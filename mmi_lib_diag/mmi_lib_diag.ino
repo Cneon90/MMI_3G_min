@@ -64,7 +64,8 @@ static uint32_t lastIllumMs = 0;
 static bool panelSeen = false;
 
 // --- optional keep-alive, like MMI_3G default ---
-static bool gKeepAlive30 = true;
+// ВНИМАНИЕ: на текущем подключении агрессивный TX может глушить панель. Начинаем с OFF.
+static bool gKeepAlive30 = false;
 static uint32_t lastKeepAliveMs = 0;
 
 static void endRxLine() {
@@ -267,13 +268,12 @@ void loop() {
 
   if (sniffLen > 0 && (millis() - sniffLastMs) > 120) flushSniff();
 
-  // Периодическая подсветка после того, как панель жива.
-  if (panelSeen && (millis() - lastIllumMs) > 650) {
+  // Периодическая подсветка/keepalive временно выключены: на этом подключении
+  // частый DLE TX может приводить к тишине панели. Сначала стабилизируем RX.
+  if (false && panelSeen && (millis() - lastIllumMs) > 650) {
     lastIllumMs = millis();
     mmi.setIllumination(MMI_ILLUMINATION);
   }
-
-  // Keep-alive 0x30, как в MMI_3G (можно выключить, если мешает).
   if (gKeepAlive30 && (millis() - lastKeepAliveMs) > 200) {
     lastKeepAliveMs = millis();
     Serial3.write((uint8_t)0x30);
