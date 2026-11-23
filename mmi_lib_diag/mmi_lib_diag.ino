@@ -273,7 +273,7 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) {}
 
-  mmi.reconfigure(9600, SERIAL_8E1);
+  // Конструктор Mmi уже сделал Serial3.begin(9600, SERIAL_8E1).
   mmi.setTapRx(sniffRxByte);
   mmi.setTapTx(sniffTxFrame);
 
