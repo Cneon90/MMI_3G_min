@@ -1,7 +1,7 @@
 #ifndef MMIBUTTON_H
 #define MMIBUTTON_H
 
-#include <arduinoIO.h>
+#include "../arduinoIO.h"
 
 class MmiButtonInput : public Input {
   public:
