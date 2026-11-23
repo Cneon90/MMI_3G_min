@@ -40,7 +40,7 @@ static const ButtonMapEntry kButtons[] = {
 };
 static constexpr size_t kButtonEntryCount = sizeof(kButtons) / sizeof(kButtons[0]);
 
-Mmi mmi(&Serial3, SERIAL_8N1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
+Mmi mmi(&Serial3, SERIAL_8E1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
 MmiButton *gButtons[kButtonEntryCount] = {nullptr};
 MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
 bool gLastPressed[kButtonEntryCount] = {false};
@@ -62,6 +62,7 @@ static uint32_t lastImgMs = 0;
 static uint32_t lastPanelAliveMs = 0;
 static uint32_t lastIllumMs = 0;
 static bool panelSeen = false;
+static uint32_t lastPanelSeenMs = 0;
 
 // --- optional keep-alive, like MMI_3G default ---
 // ВНИМАНИЕ: на текущем подключении агрессивный TX может глушить панель. Начинаем с OFF.
@@ -188,6 +189,8 @@ static void flushSniff() {
   }
 
   if (!panelAck && !allZero) {
+    bool firstContact = (lastPanelSeenMs == 0);
+    lastPanelSeenMs = millis();
     lastPanelAliveMs = millis();
     if (!panelSeen) {
       panelSeen = true;
@@ -198,6 +201,15 @@ static void flushSniff() {
     // ACK на не-ACK bursts, как в MMI_3G sniff.
     Serial3.write((uint8_t)0x06);
     Serial.println(F("[TX -> PANEL ACK] 06 (auto-ACK burst)"));
+
+    // Если Arduino стартовал раньше панели - повторяем init один раз.
+    if (firstContact) {
+      printStage("Panel first contact: resend init (illum + enableKeys)");
+      delay(30);
+      mmi.setIllumination(MMI_ILLUMINATION);
+      delay(50);
+      mmi.enableKeys();
+    }
   }
 
   sniffLen = 0;
@@ -239,8 +251,8 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) {}
 
-  // Важно: на 8N1 мы видим 67 3E/3A события. MMI_3G использовал 8E1 + аппаратный инвертор.
-  mmi.reconfigure(9600, SERIAL_8N1);
+  // MMI_3G использовал 8E1. На 8E1 панель понимает DLE TX (подсветка/enableKeys).
+  mmi.reconfigure(9600, SERIAL_8E1);
   mmi.setTapRx(sniffRxByte);
   mmi.setTapTx(sniffTxFrame);
 
@@ -251,7 +263,7 @@ void setup() {
 
   Serial.println();
   Serial.println(F("=== MMI lib diag ==="));
-  Serial.println(F("Port: Serial3 RX3=15 TX3=14, 9600 8N1"));
+  Serial.println(F("Port: Serial3 RX3=15 TX3=14, 9600 8E1"));
   Serial.println(F("DLE parser: arduinoMMI. Image events: 67 3E/3A decoder."));
 
   delay(300);
