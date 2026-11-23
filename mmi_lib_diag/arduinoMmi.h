@@ -95,7 +95,14 @@ public:
     this->write(message, sizeof(message));
   }
   void update(void (*mmiCallback)(uint8_t code)) {
-    while (_serial->available() && _readIndex < _bufferSize) {
+    while (_serial->available()) {
+      // Не даём парсеру "залипнуть": если буфер заполнен мусором (RX без
+      // инвертора), сбрасываем состояние и продолжаем читать.
+      if (_readIndex >= _bufferSize) {
+        _startIndex = -1;
+        _endIndex = -1;
+        _readIndex = 0;
+      }
       uint8_t data = _serial->read();
       // === [TAP] перехват каждого входящего байта (включая ACK 0x06 от панели) ===
       if (_tapRx) _tapRx(data);

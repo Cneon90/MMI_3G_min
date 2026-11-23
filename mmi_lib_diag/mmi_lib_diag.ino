@@ -273,7 +273,11 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) {}
 
-  // Конструктор Mmi уже сделал Serial3.begin(9600, SERIAL_8E1).
+  // ВАЖНО: Mmi - глобальный объект, его конструктор вызывает Serial3.begin()
+  // ещё до инициализации самого Serial3 (порядок глобальных конструкторов),
+  // поэтому UART остаётся не настроенным. Явно инициализируем здесь.
+  Serial3.begin(9600, SERIAL_8E1);
+  mmi.resetParser();
   mmi.setTapRx(sniffRxByte);
   mmi.setTapTx(sniffTxFrame);
 
@@ -290,7 +294,9 @@ void setup() {
 
   delay(300);
   uart8E1(); mmi.setIllumination(gIllumination); uart8N1();
-  if (gVerbose) printStage("Boot: illumination sent");
+  delay(50);
+  uart8E1(); mmi.enableKeys(); uart8N1();
+  if (gVerbose) printStage("Boot: illumination + enableKeys sent");
 }
 
 void loop() {
