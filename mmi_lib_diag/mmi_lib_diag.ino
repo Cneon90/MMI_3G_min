@@ -71,9 +71,15 @@ static uint8_t burstLen = 0;
 static uint32_t lastRxMs = 0;
 static uint32_t lastPanelSeenMs = 0;
 static uint32_t lastPanelRxMs = 0;
-static uint32_t lastIllumMs = 0;
 static bool panelSeen = false;
 static bool rxLineOpen = false;
+static bool gSuppressAck = false;
+
+// Keep-alive: панель надо кормить байтом 0x30 каждые 200 мс (как в MMI_3G),
+// иначе она замолкает и перестаёт присылать события/кадры колёс.
+static bool gKeepAlive = true;
+static const uint32_t kKaIntervalMs = 200;
+static uint32_t gKaNextMs = 0;
 
 // ---------------- image event carry/dedup ----------------
 static uint8_t carry[2] = {0, 0};
@@ -126,7 +132,6 @@ static void txIllumination() {
     Serial.println();
   }
   gMmi->setIllumination(gIllumination);
-  lastIllumMs = millis();
 }
 
 static void txEnableKeys() {
@@ -162,37 +167,47 @@ static void setWheel(uint8_t id, int8_t amount) {
   }
 }
 
-// ---------------- image events (67 3E/3A) ----------------
-static int imgPressToBtn(uint8_t c) {
-  switch (c) {
-    case 0x8F: return 0x38; case 0xCF: return 0x18; case 0xDF: return 0x10;
-    case 0xE1: return 0x0F; case 0xE3: return 0x0E; case 0xE5: return 0x0D;
-    case 0xE7: return 0x0C; case 0xE9: return 0x0B; case 0xEB: return 0x0A;
-    case 0xEF: return 0x08; case 0xF1: return 0x07; case 0xF3: return 0x06;
-    case 0xF5: return 0x05; case 0xF7: return 0x04; case 0xF9: return 0x03;
-    case 0xFB: return 0x02; case 0xFD: return 0x01;
+// ---------------- image events (67 3E/3A + список unit-кодов) ----------------
+static bool isValidBtnId(uint8_t id) {
+  for (size_t i = 0; i < kButtonEntryCount; ++i) {
+    if (kButtons[i].id == id) return true;
   }
-  return -1;
-}
-
-static int imgReleaseToBtn(uint8_t c) {
-  switch (c) {
-    case 0x1E: return 0x38; case 0x9E: return 0x18; case 0xBE: return 0x10;
-    case 0xC2: return 0x0F; case 0xC6: return 0x0E; case 0xCA: return 0x0D;
-    case 0xCE: return 0x0C; case 0xD2: return 0x0B; case 0xD6: return 0x0A;
-    case 0xDE: return 0x08; case 0xE2: return 0x07; case 0xE6: return 0x06;
-    case 0xEA: return 0x05; case 0xEE: return 0x04; case 0xF2: return 0x03;
-    case 0xF6: return 0x02; case 0xFA: return 0x01;
-  }
-  return -1;
-}
-
-static bool imgEvtDecode(const uint8_t *buf, size_t len, size_t i, int &id, bool &pressed) {
-  if (i + 2 >= len || buf[i] != 0x67) return false;
-  uint8_t b1 = buf[i + 1], b2 = buf[i + 2];
-  if (b1 == 0x3E) { int v = imgPressToBtn(b2); if (v > 0) { id = v; pressed = true; return true; } }
-  if (b1 == 0x3A) { int v = imgReleaseToBtn(b2); if (v > 0) { id = v; pressed = false; return true; } }
   return false;
+}
+
+// Event-кадр: 0x67 [3E|3A] <unit-код> <unit-код> ... 0x00
+// Каждый unit-код сам кодирует press/release:
+//   press   = 0xFF - 2*id   (нечётный)
+//   release = 0xFE - 4*id   (чётный)
+// Поэтому разбираем весь список, а не только 3-й байт.
+static bool decodeUnitCode(uint8_t c, bool &pressed, uint8_t &id) {
+  uint8_t d1 = (uint8_t)(0xFE - c);
+  if ((d1 & 0x03) == 0) {
+    uint8_t t = (uint8_t)(d1 >> 2);
+    if (isValidBtnId(t)) { id = t; pressed = false; return true; }
+  }
+  uint8_t d2 = (uint8_t)(0xFF - c);
+  if ((d2 & 0x01) == 0) {
+    uint8_t t = (uint8_t)(d2 >> 1);
+    if (isValidBtnId(t)) { id = t; pressed = true; return true; }
+  }
+  return false;
+}
+
+static void fireUnitEvent(uint8_t id, bool pressed) {
+  if (id == (uint8_t)lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 700) return;
+  lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
+
+  setButton(id, pressed);
+  if (gVerbose) {
+    endRxLine();
+    Serial.print(F("[BTN-IMG] "));
+    Serial.print(pressed ? F("DOWN") : F("UP"));
+    Serial.print(F(" id=0x"));
+    printHex8(id);
+    Serial.print(' ');
+    Serial.println(btnName(id));
+  }
 }
 
 static void imgFireEvents(const uint8_t *buf, size_t len) {
@@ -201,23 +216,24 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
   for (size_t k = 0; k < carryLen && n < sizeof(comb); ++k) comb[n++] = carry[k];
   for (size_t k = 0; k < len && n < sizeof(comb); ++k) comb[n++] = buf[k];
 
-  for (size_t i = 0; i + 2 < n; ++i) {
-    int id; bool pressed;
-    if (!imgEvtDecode(comb, n, i, id, pressed)) continue;
-    if (id == lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 700) continue;
-    lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
+  size_t i = 0;
+  while (i + 1 < n) {
+    if (comb[i] != 0x67) { ++i; continue; }
 
-    setButton((uint8_t)id, pressed);
-    if (gVerbose) {
-      endRxLine();
-      Serial.print(F("[BTN-IMG] "));
-      Serial.print(pressed ? F("DOWN") : F("UP"));
-      Serial.print(F(" id=0x"));
-      printHex8((uint8_t)id);
-      Serial.print(' ');
-      Serial.println(btnName((uint8_t)id));
+    // Кадр заканчивается на 0x00, на следующем 0x67 или на конце burst.
+    size_t end = n;
+    for (size_t k = i + 1; k < n; ++k) {
+      if (comb[k] == 0x00 || comb[k] == 0x67) { end = k; break; }
     }
-    i += 2;
+    if (end - (i + 1) > 8) end = i + 1 + 8;  // защита от мусора
+
+    for (size_t j = i + 1; j < end; ++j) {
+      uint8_t c = comb[j];
+      if (c == 0x3E || c == 0x3A) continue;  // маркер кадра
+      bool pressed; uint8_t id;
+      if (decodeUnitCode(c, pressed, id)) fireUnitEvent(id, pressed);
+    }
+    i = end;
   }
 
   carryLen = 0;
@@ -303,7 +319,9 @@ static void flushBurst() {
     imgFireEvents(burst, burstLen);
 
     // Same as mmi_raw_diag: ACK any non-ACK burst from the panel.
-    txAck();
+    // Если по событию уже был fast-ACK, второй раз не шлём.
+    if (!gSuppressAck) txAck();
+    gSuppressAck = false;
 
     if (firstContact) {
       vstage(F("Panel first contact: resend illum + enableKeys"));
@@ -332,6 +350,22 @@ static void pollRx() {
       }
       printHex8(b);
       Serial.print(' ');
+    }
+
+    // Fast-ACK: как в MMI_3G — на событие кнопки отвечаем сразу, не ждём
+    // конца burst, иначе панель может замолчать.
+    if (burstLen >= 3 && !gSuppressAck && burst[burstLen - 3] == 0x67) {
+      uint8_t c1 = burst[burstLen - 2], c2 = burst[burstLen - 1];
+      bool pressed; uint8_t id;
+      if ((c1 == 0x3E || c1 == 0x3A) && decodeUnitCode(c2, pressed, id) &&
+          ((c1 == 0x3A) == pressed)) {
+        Serial3.write((uint8_t)0x06);
+        gSuppressAck = true;
+        if (gVerbose) {
+          endRxLine();
+          Serial.println(F("[TX -> PANEL] 06 (fast ACK event)"));
+        }
+      }
     }
 
     if (waitCrc) {
@@ -372,7 +406,7 @@ static void pollRx() {
 
 // ---------------- console ----------------
 static void printHelp() {
-  Serial.println(F("Commands: v=verbose, bXX=illum hex (bFF), ?=help"));
+  Serial.println(F("Commands: v=verbose, k=keepalive on/off, bXX=illum hex (bFF), ?=help"));
 }
 
 static void handleConsole() {
@@ -386,6 +420,11 @@ static void handleConsole() {
     } else if (c == '?') {
       endRxLine();
       printHelp();
+    } else if (c == 'k' || c == 'K') {
+      gKeepAlive = !gKeepAlive;
+      endRxLine();
+      Serial.print(F("Keep-alive 0x30: "));
+      Serial.println(gKeepAlive ? F("ON (200 ms)") : F("OFF"));
     } else if (c == 'b' || c == 'B') {
       char hex[3] = {0, 0, 0};
       uint8_t n = 0;
@@ -440,9 +479,11 @@ void loop() {
   handleConsole();
   pollRx();
 
-  // panel ping / keep illumination alive
-  if (panelSeen && (millis() - lastIllumMs) > 650) {
-    txIllumination();
+  // Keep-alive: одиночный 0x30 каждые 200 мс (как в MMI_3G).
+  // Без него панель замолкает и перестаёт слать события/кадры колёс.
+  if (gKeepAlive && (int32_t)(millis() - gKaNextMs) >= 0) {
+    Serial3.write((uint8_t)0x30);
+    gKaNextMs = millis() + kKaIntervalMs;
   }
 
   // library button state machines
