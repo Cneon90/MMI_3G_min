@@ -59,6 +59,13 @@ static MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
 static MmiWheel  *gWheels[kWheelEntryCount]  = {nullptr};
 static bool gLastPressed[kButtonEntryCount] = {false};
 
+// Авто-отпуск: панель не всегда присылает release по кнопке (особенно без
+// инвертора). Если по кнопке давно не было событий — считаем, что отпущена,
+// иначе повторное нажатие никогда не сработает.
+static bool gBtnDown[kButtonEntryCount] = {false};
+static uint32_t gBtnLastEventMs[kButtonEntryCount] = {0};
+static constexpr uint32_t kAutoReleaseMs = 400;
+
 // ---------------- DLE parser state (same as mmi_raw_diag) ----------------
 static uint8_t payload[64];
 static uint8_t payloadLen = 0;
@@ -154,6 +161,8 @@ static void panelReady() {
 static void setButton(uint8_t id, bool pressed) {
   for (size_t i = 0; i < kButtonEntryCount; ++i) {
     if (gButtons[i] && kButtons[i].id == id) {
+      gBtnDown[i] = pressed;
+      gBtnLastEventMs[i] = millis();
       gButtons[i]->updateTrigger(id, pressed);
     }
   }
@@ -195,7 +204,7 @@ static bool decodeUnitCode(uint8_t c, bool &pressed, uint8_t &id) {
 }
 
 static void fireUnitEvent(uint8_t id, bool pressed) {
-  if (id == (uint8_t)lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 700) return;
+  if (id == (uint8_t)lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 120) return;
   lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
 
   setButton(id, pressed);
@@ -227,11 +236,18 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
     }
     if (end - (i + 1) > 8) end = i + 1 + 8;  // защита от мусора
 
+    int fired = 0;
     for (size_t j = i + 1; j < end; ++j) {
       uint8_t c = comb[j];
       if (c == 0x3E || c == 0x3A) continue;  // маркер кадра
       bool pressed; uint8_t id;
-      if (decodeUnitCode(c, pressed, id)) fireUnitEvent(id, pressed);
+      if (decodeUnitCode(c, pressed, id)) { fireUnitEvent(id, pressed); ++fired; }
+    }
+    if (gVerbose && fired == 0) {
+      endRxLine();
+      Serial.print(F("[EVT-RAW] "));
+      for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
+      Serial.println();
     }
     i = end;
   }
@@ -490,6 +506,13 @@ void loop() {
   for (size_t i = 0; i < kButtonEntryCount; ++i) {
     MmiButton *btn = gButtons[i];
     if (!btn) continue;
+
+    // Авто-отпуск, если панель не прислала release.
+    if (gBtnDown[i] && (millis() - gBtnLastEventMs[i]) > kAutoReleaseMs) {
+      gBtnDown[i] = false;
+      btn->updateTrigger(kButtons[i].id, false);
+    }
+
     btn->update();
     bool pressedNow = btn->isPressed() || btn->isHeld();
     if (pressedNow != gLastPressed[i]) {
