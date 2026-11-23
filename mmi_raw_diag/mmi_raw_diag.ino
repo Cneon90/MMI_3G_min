@@ -85,16 +85,16 @@ void flushBurst() {
 
   // Как в MMI_3G: отвечаем ACK 0x06 на не-ACK burst от панели.
   if (!panelAck) {
-    bool longSilence = (lastPanelSeenMs == 0) || ((millis() - lastPanelSeenMs) > 5000);
+    bool firstContact = (lastPanelSeenMs == 0);
     lastPanelSeenMs = millis();
 
     Serial3.write((byte)0x06);
     Serial.print("[TX -> PANEL ACK] 06");
     Serial.println(" (auto-ACK on burst, MMI_3G style)");
 
-    // Если панель появилась после тишины/переподключения питания - повторяем init.
-    if (longSilence) {
-      printStage("Panel seen after silence: resend init (illum + enableKeys)");
+    // Если панель появилась после старта Arduino - повторяем init один раз.
+    if (firstContact) {
+      printStage("Panel first contact: resend init (illum + enableKeys)");
       delay(30);
       sendPacket("illumMax", PKT_ILLUM_MAX, sizeof(PKT_ILLUM_MAX),
                  "Arduino -> Panel: resend illumination");
@@ -141,13 +141,12 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) {}
 
-  // MMI_3G использовал 9600 8E1 с аппаратным инвертором на RX.
-  // На этом подключении 8N1 давал более узнаваемые пинги 67 1A ...; пробуем 8N1.
-  Serial3.begin(9600, SERIAL_8N1);
+  // MMI_3G использовал 9600 8E1 (even parity). Пробуем 8E1, чтобы панель понимала DLE TX.
+  Serial3.begin(9600, SERIAL_8E1);
 
   Serial.println();
   Serial.println("=== MMI raw diag ===");
-  Serial.println("Port: Serial3 RX3=15 TX3=14, 9600 8N1");
+  Serial.println("Port: Serial3 RX3=15 TX3=14, 9600 8E1");
   Serial.println("[RX] = raw bytes from panel, [TX -> PANEL ...] = bytes sent by Arduino");
 
   delay(300);
