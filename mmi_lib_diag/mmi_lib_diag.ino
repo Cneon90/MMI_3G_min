@@ -65,7 +65,8 @@ static bool panelSeen = false;
 static uint32_t lastPanelSeenMs = 0;
 
 // --- optional keep-alive, like MMI_3G default ---
-static bool gKeepAlive30 = true;
+// 0x30 keepalive может мешать на 8E1 без инвертора; пробуем только periodic illum.
+static bool gKeepAlive30 = false;
 static uint32_t lastKeepAliveMs = 0;
 
 static void endRxLine() {
