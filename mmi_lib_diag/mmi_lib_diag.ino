@@ -40,7 +40,7 @@ static const ButtonMapEntry kButtons[] = {
 };
 static constexpr size_t kButtonEntryCount = sizeof(kButtons) / sizeof(kButtons[0]);
 
-Mmi mmi(&Serial3, SERIAL_8N1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
+Mmi mmi(&Serial3, SERIAL_8E1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
 MmiButton *gButtons[kButtonEntryCount] = {nullptr};
 MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
 bool gLastPressed[kButtonEntryCount] = {false};
@@ -77,10 +77,9 @@ static uint8_t gLedSweepIdx = 0;
 static uint32_t gLedSweepNextMs = 0;
 static bool gLedSweepOn = false;
 
-// RX лучше читается на 8N1, но DLE TX панель понимает на 8E1 (без инвертора на RX).
-// Хак: временно переключаем UART на 8E1 для DLE-команд, потом обратно на 8N1.
-static void uart8E1() { mmi.reconfigure(9600, SERIAL_8E1); delay(2); }
-static void uart8N1() { Serial3.flush(); delay(2); mmi.reconfigure(9600, SERIAL_8N1); }
+// Тест LED: чистый 8E1 (как MMI_3G). RX будет шумным, но TX кадры корректные.
+static void uart8E1() {}
+static void uart8N1() {}
 
 static void endRxLine() {
   if (rxLineOpen) {
@@ -212,17 +211,18 @@ static void flushSniff() {
     }
     imgFireEvents(sniffBuf, sniffLen);
 
-    // ACK на не-ACK bursts, как в MMI_3G sniff.
+    // ACK на не-ACK bursts, как в MMI_3G sniff. ВАЖНО: ACK шлём в 8E1.
+    uart8E1();
     Serial3.write((uint8_t)0x06);
-    Serial.println(F("[TX -> PANEL ACK] 06 (auto-ACK burst)"));
+    Serial3.flush();
+    uart8N1();
+    Serial.println(F("[TX -> PANEL ACK] 06 (auto-ACK burst, 8E1)"));
 
     // Если Arduino стартовал раньше панели - повторяем init один раз.
     if (firstContact) {
-      printStage("Panel first contact: resend init (illum + enableKeys) via 8E1");
+      printStage("Panel first contact: resend init (illum only)");
       delay(30);
       uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
-      delay(50);
-      uart8E1(); mmi.enableKeys(); uart8N1();
     }
   }
 
@@ -265,8 +265,7 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) {}
 
-  // RX читаем на 8N1 (чище 67 3E/3A), DLE TX шлём на 8E1 временно.
-  mmi.reconfigure(9600, SERIAL_8N1);
+  mmi.reconfigure(9600, SERIAL_8E1);
   mmi.setTapRx(sniffRxByte);
   mmi.setTapTx(sniffTxFrame);
 
@@ -277,15 +276,12 @@ void setup() {
 
   Serial.println();
   Serial.println(F("=== MMI lib diag ==="));
-  Serial.println(F("Port: Serial3 RX3=15 TX3=14, RX=8N1 TX(DLE)=8E1 hack"));
+  Serial.println(F("Port: Serial3 RX3=15 TX3=14, 9600 8E1 pure (LED test)"));
   Serial.println(F("DLE parser: arduinoMMI. Image events: 67 3E/3A decoder."));
 
   delay(300);
-  printStage("Boot: send illumination (DLE 60 FF) via 8E1");
+  printStage("Boot: send illumination (DLE 60 FF) only (no enableKeys)");
   uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
-  delay(50);
-  printStage("Boot: send enableKeys (DLE 70 12) via 8E1");
-  uart8E1(); mmi.enableKeys(); uart8N1();
 
   printStage("Waiting for panel...");
 }
@@ -305,39 +301,20 @@ void loop() {
     Serial3.write((uint8_t)0x30);
   }
 
-  // Диагностика LED: через 5с после первого контакта по очереди зажигаем все кнопки.
-  if (panelSeen && !gLedSweepDone && !gLedSweepActive && (millis() - panelFirstSeenMs) > 5000) {
-    gLedSweepActive = true;
-    gLedSweepIdx = 0;
-    gLedSweepOn = false;
-    gLedSweepNextMs = millis();
-    printStage("LED sweep start: cycling all button LEDs");
-  }
-  if (gLedSweepActive && (int32_t)(millis() - gLedSweepNextMs) >= 0) {
-    if (!gLedSweepOn) {
-      if (gLedSweepIdx >= kButtonEntryCount) {
-        gLedSweepActive = false;
-        gLedSweepDone = true;
-        printStage("LED sweep done");
-      } else {
-        uint8_t id = kButtons[gLedSweepIdx].id;
-        endRxLine();
-        Serial.print(F("[LED-SWEEP] ON  id=0x")); printHex8(id);
-        Serial.print(' '); Serial.println(btnName(id));
-        uart8E1(); mmi.setLight(id, true); uart8N1();
-        gLedSweepOn = true;
-        gLedSweepNextMs = millis() + 700;
-      }
-    } else {
-      uint8_t id = kButtons[gLedSweepIdx].id;
-      endRxLine();
-      Serial.print(F("[LED-SWEEP] OFF id=0x")); printHex8(id);
-      Serial.print(' '); Serial.println(btnName(id));
-      uart8E1(); mmi.setLight(id, false); uart8N1();
-      gLedSweepOn = false;
-      gLedSweepIdx++;
-      gLedSweepNextMs = millis() + 200;
-    }
+  // Простой RAW тест: каждую 1с шлём NAV ON raw DLE-кадром, минуя библиотеку.
+  static uint32_t lastRawLedMs = 0;
+  if (panelSeen && (millis() - lastRawLedMs) > 1000) {
+    lastRawLedMs = millis();
+    uint8_t frame[] = {0x10, 0x02, 0x68, 0x01, 0x05, 0x10, 0x03, 0x93};
+    endRxLine();
+    Serial.println(F("[RAW-LED] NAV id=0x05 ON (raw)"));
+    Serial.print(F("[TX -> PANEL] "));
+    for (uint8_t i = 0; i < sizeof(frame); i++) { printHex8(frame[i]); Serial.print(' '); }
+    Serial.println();
+    uart8E1();
+    Serial3.write(frame, sizeof(frame));
+    Serial3.flush();
+    uart8N1();
   }
 
   // Зеркалим состояние кнопок на подсветку рядом с кнопкой.
