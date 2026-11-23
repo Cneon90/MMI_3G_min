@@ -1,0 +1,15 @@
+# Build / IDE
+.build/
+.cache/
+.vscode/
+.idea/
+
+# Arduino / PlatformIO
+.pio/
+*.elf
+*.hex
+*.bin
+
+# OS
+Thumbs.db
+.DS_Store

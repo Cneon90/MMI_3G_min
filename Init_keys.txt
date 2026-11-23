@@ -1,0 +1,41 @@
+#include <arduinoMmi.h>
+
+// Используем Serial1 (Pin 19 = RX1, Pin 18 = TX1), режим SERIAL_8N1 или SERIAL_8N2
+Mmi mmi(&Serial1, SERIAL_8N1, 64, 30, 2);
+
+MmiButton *btnSetup;
+MmiWheel *mainWheel;
+
+void onMmiEvent(uint8_t code) {
+  Serial.print("System event: 0x");
+  Serial.println(code, HEX);
+
+  // Когда панель проснулась (0x38 или 0xFF), отправляем команду активации 0x70 0x12
+  if (code == 0x38 || code == 0xFF) {
+    mmi.enableKeys();
+  }
+  // Когда придёт 0x35 — клавиатура успешно переведена в рабочий режим!
+  if (code == 0x35) {
+    Serial.println("Klaviaturа aktivirovana (0x35)!");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Регистрируем кнопки (пример: 0x01 - SETUP, 0x02 - RETURN и т.д.) и главное колесо (0x50)
+  btnSetup = mmi.createButton(0x01);
+  mainWheel = mmi.createWheel(0x50);
+
+  delay(500);
+  mmi.enableKeys();           // Отправляем 10 02 70 12 10 03 A7
+  mmi.setIllumination(0xFF);  // Включаем подсветку на максимум
+}
+
+void loop() {
+  mmi.update(onMmiEvent);
+
+  if (btnSetup && btnSetup->isPressed()) {
+    Serial.println("SETUP pressed!");
+  }
+}
