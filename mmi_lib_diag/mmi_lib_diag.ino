@@ -58,6 +58,15 @@ static MmiButton *gButtons[kButtonEntryCount] = {nullptr};
 static MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
 static MmiWheel  *gWheels[kWheelEntryCount]  = {nullptr};
 static bool gLastPressed[kButtonEntryCount] = {false};
+static int16_t gWheelPending[kWheelEntryCount] = {0};
+
+// Типы event-кадров панели: 67 <type> [<unit-код>] ...
+// Из чистого эксперимента (вращение колеса без нажатий):
+//   BE -> колесо в одну сторону, F2 -> в другую.
+static constexpr uint8_t kEvtTypePress     = 0x3E;
+static constexpr uint8_t kEvtTypeRelease   = 0x3A;
+static constexpr uint8_t kWheelTypePlus    = 0xBE;
+static constexpr uint8_t kWheelTypeMinus   = 0xF2;
 
 // Авто-отпуск: панель не всегда присылает release по кнопке (особенно без
 // инвертора). Если по кнопке давно не было событий — считаем, что отпущена,
@@ -87,6 +96,15 @@ static bool gSuppressAck = false;
 static bool gKeepAlive = true;
 static const uint32_t kKaIntervalMs = 200;
 static uint32_t gKaNextMs = 0;
+static uint32_t gKaLogMs = 0;
+
+// Illum-цикл 650 мс: панель ждёт периодический 60 <яркость> как "я жив"
+// (KeyPanelPlayer$KeepPlayingSignal: sleep(650) + setIllumination).
+// Без него панель через ~5-7 с засыпает / гасит подсветку.
+static bool gIllumPing = true;
+static const uint32_t kIllumPingMs = 650;
+static uint32_t gIllumNextMs = 0;
+static uint32_t gIllumLogMs = 0;
 
 // ---------------- image event carry/dedup ----------------
 static uint8_t carry[2] = {0, 0};
@@ -131,14 +149,16 @@ static void txAck() {
   }
 }
 
-static void txIllumination() {
-  if (gVerbose) {
+static void txIllumination(bool forceLog = false) {
+  gMmi->setIllumination(gIllumination);
+  gIllumNextMs = millis() + kIllumPingMs;
+  if (gVerbose && (forceLog || (uint32_t)(millis() - gIllumLogMs) >= 2000)) {
+    gIllumLogMs = millis();
     endRxLine();
     Serial.print(F("[TX -> PANEL illum] 60 "));
     printHex8(gIllumination);
     Serial.println();
   }
-  gMmi->setIllumination(gIllumination);
 }
 
 static void txEnableKeys() {
@@ -154,7 +174,7 @@ static void panelReady() {
   lastPanelSeenMs = millis();
   endRxLine();
   Serial.println(F("[PANEL] READY (0x35) - keys enabled"));
-  txIllumination();
+  txIllumination(true);
 }
 
 // ---------------- library state feeding ----------------
@@ -171,7 +191,10 @@ static void setButton(uint8_t id, bool pressed) {
 static void setWheel(uint8_t id, int8_t amount) {
   for (size_t i = 0; i < kWheelEntryCount; ++i) {
     if (gWheels[i] && kWheels[i].id == id) {
-      gWheels[i]->turn(id, amount);
+      int16_t v = gWheelPending[i] + amount;
+      if (v > 127) v = 127;
+      if (v < -127) v = -127;
+      gWheelPending[i] = v;
     }
   }
 }
@@ -229,21 +252,27 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
   while (i + 1 < n) {
     if (comb[i] != 0x67) { ++i; continue; }
 
+    uint8_t type = comb[i + 1];
+
     // Кадр заканчивается на 0x00, на следующем 0x67 или на конце burst.
     size_t end = n;
-    for (size_t k = i + 1; k < n; ++k) {
+    for (size_t k = i + 2; k < n; ++k) {
       if (comb[k] == 0x00 || comb[k] == 0x67) { end = k; break; }
     }
-    if (end - (i + 1) > 8) end = i + 1 + 8;  // защита от мусора
+    if (end > i + 2 + 4) end = i + 2 + 4;  // защита от мусора
 
-    int fired = 0;
-    for (size_t j = i + 1; j < end; ++j) {
-      uint8_t c = comb[j];
-      if (c == 0x3E || c == 0x3A) continue;  // маркер кадра
-      bool pressed; uint8_t id;
-      if (decodeUnitCode(c, pressed, id)) { fireUnitEvent(id, pressed); ++fired; }
-    }
-    if (gVerbose && fired == 0) {
+    if (type == kEvtTypePress || type == kEvtTypeRelease) {
+      if (i + 2 < end) {
+        bool pressed; uint8_t id;
+        if (decodeUnitCode(comb[i + 2], pressed, id) && pressed == (type == kEvtTypePress)) {
+          fireUnitEvent(id, pressed);
+        }
+      }
+    } else if (type == kWheelTypePlus) {
+      setWheel(0x50, +1);
+    } else if (type == kWheelTypeMinus) {
+      setWheel(0x50, -1);
+    } else if (gVerbose) {
       endRxLine();
       Serial.print(F("[EVT-RAW] "));
       for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
@@ -422,7 +451,7 @@ static void pollRx() {
 
 // ---------------- console ----------------
 static void printHelp() {
-  Serial.println(F("Commands: v=verbose, k=keepalive on/off, bXX=illum hex (bFF), ?=help"));
+  Serial.println(F("Commands: v=verbose, k=ka 0x30 on/off, i=illum-ping on/off, bXX=illum hex (bFF), ?=help"));
 }
 
 static void handleConsole() {
@@ -441,6 +470,11 @@ static void handleConsole() {
       endRxLine();
       Serial.print(F("Keep-alive 0x30: "));
       Serial.println(gKeepAlive ? F("ON (200 ms)") : F("OFF"));
+    } else if (c == 'i' || c == 'I') {
+      gIllumPing = !gIllumPing;
+      endRxLine();
+      Serial.print(F("Illum-ping 60 xx: "));
+      Serial.println(gIllumPing ? F("ON (650 ms)") : F("OFF"));
     } else if (c == 'b' || c == 'B') {
       char hex[3] = {0, 0, 0};
       uint8_t n = 0;
@@ -454,7 +488,7 @@ static void handleConsole() {
       }
       if (n > 0) {
         gIllumination = (uint8_t)strtoul(hex, nullptr, 16);
-        txIllumination();
+        txIllumination(true);
         endRxLine();
         Serial.print(F("[ILLUM] set to 0x"));
         printHex8(gIllumination);
@@ -485,10 +519,10 @@ void setup() {
   printHelp();
 
   delay(300);
-  txIllumination();
+  txIllumination(true);
   delay(50);
   txEnableKeys();
-  vstage(F("Boot: illumination + enableKeys sent"));
+  vstage(F("Boot: illumination + enableKeys sent, illum-ping 650 ms on"));
 }
 
 void loop() {
@@ -500,6 +534,16 @@ void loop() {
   if (gKeepAlive && (int32_t)(millis() - gKaNextMs) >= 0) {
     Serial3.write((uint8_t)0x30);
     gKaNextMs = millis() + kKaIntervalMs;
+    if (gVerbose && (uint32_t)(millis() - gKaLogMs) >= 1000) {
+      gKaLogMs = millis();
+      endRxLine();
+      Serial.println(F("[TX -> PANEL ka] 30"));
+    }
+  }
+
+  // Illum-пинг каждые 650 мс: главный "не засыпай" сигнал панели.
+  if (gIllumPing && (int32_t)(millis() - gIllumNextMs) >= 0) {
+    txIllumination();
   }
 
   // library button state machines
@@ -528,6 +572,10 @@ void loop() {
   for (size_t i = 0; i < kWheelEntryCount; ++i) {
     MmiWheel *wheel = gWheels[i];
     if (!wheel) continue;
+    if (gWheelPending[i] != 0) {
+      wheel->turn(kWheels[i].id, (int8_t)gWheelPending[i]);
+      gWheelPending[i] = 0;
+    }
     wheel->update();
     if (wheel->wasTurned()) {
       endRxLine();
