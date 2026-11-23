@@ -257,9 +257,10 @@ void setup() {
   delay(300);
   printStage("Boot: send illumination (DLE 60 FF)");
   mmi.setIllumination(MMI_ILLUMINATION);
+  delay(50);
+  printStage("Boot: send enableKeys (DLE 70 12)");
+  mmi.enableKeys();
 
-  // Не шлём 70 12 enableKeys по умолчанию: в MMI_3G это глушило события этой панели.
-  printStage("Boot: NOT sending enableKeys (70 12) by default");
   printStage("Waiting for panel...");
 }
 
