@@ -21,6 +21,7 @@ byte burst[64];
 byte burstLen = 0;
 uint32_t lastRxMs = 0;
 bool rxLineOpen = false;
+uint32_t lastPanelSeenMs = 0;
 
 void endRxLine() {
   if (rxLineOpen) {
@@ -84,9 +85,23 @@ void flushBurst() {
 
   // Как в MMI_3G: отвечаем ACK 0x06 на не-ACK burst от панели.
   if (!panelAck) {
+    bool longSilence = (lastPanelSeenMs == 0) || ((millis() - lastPanelSeenMs) > 5000);
+    lastPanelSeenMs = millis();
+
     Serial3.write((byte)0x06);
     Serial.print("[TX -> PANEL ACK] 06");
     Serial.println(" (auto-ACK on burst, MMI_3G style)");
+
+    // Если панель появилась после тишины/переподключения питания - повторяем init.
+    if (longSilence) {
+      printStage("Panel seen after silence: resend init (illum + enableKeys)");
+      delay(30);
+      sendPacket("illumMax", PKT_ILLUM_MAX, sizeof(PKT_ILLUM_MAX),
+                 "Arduino -> Panel: resend illumination");
+      delay(50);
+      sendPacket("enableKeys", PKT_ENABLE_KEYS, sizeof(PKT_ENABLE_KEYS),
+                 "Arduino -> Panel: resend enableKeys");
+    }
   }
 
   burstLen = 0;
