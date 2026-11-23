@@ -40,7 +40,7 @@ static const ButtonMapEntry kButtons[] = {
 };
 static constexpr size_t kButtonEntryCount = sizeof(kButtons) / sizeof(kButtons[0]);
 
-Mmi mmi(&Serial3, SERIAL_8E1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
+Mmi mmi(&Serial3, SERIAL_8N1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
 MmiButton *gButtons[kButtonEntryCount] = {nullptr};
 MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
 bool gLastPressed[kButtonEntryCount] = {false};
@@ -68,6 +68,11 @@ static uint32_t lastPanelSeenMs = 0;
 // 0x30 keepalive может мешать на 8E1 без инвертора; пробуем только periodic illum.
 static bool gKeepAlive30 = false;
 static uint32_t lastKeepAliveMs = 0;
+
+// RX лучше читается на 8N1, но DLE TX панель понимает на 8E1 (без инвертора на RX).
+// Хак: временно переключаем UART на 8E1 для DLE-команд, потом обратно на 8N1.
+static void uart8E1() { mmi.reconfigure(9600, SERIAL_8E1); delay(2); }
+static void uart8N1() { Serial3.flush(); delay(2); mmi.reconfigure(9600, SERIAL_8N1); }
 
 static void endRxLine() {
   if (rxLineOpen) {
@@ -204,11 +209,11 @@ static void flushSniff() {
 
     // Если Arduino стартовал раньше панели - повторяем init один раз.
     if (firstContact) {
-      printStage("Panel first contact: resend init (illum + enableKeys)");
+      printStage("Panel first contact: resend init (illum + enableKeys) via 8E1");
       delay(30);
-      mmi.setIllumination(MMI_ILLUMINATION);
+      uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
       delay(50);
-      mmi.enableKeys();
+      uart8E1(); mmi.enableKeys(); uart8N1();
     }
   }
 
@@ -251,8 +256,8 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 2000) {}
 
-  // MMI_3G использовал 8E1. На 8E1 панель понимает DLE TX (подсветка/enableKeys).
-  mmi.reconfigure(9600, SERIAL_8E1);
+  // RX читаем на 8N1 (чище 67 3E/3A), DLE TX шлём на 8E1 временно.
+  mmi.reconfigure(9600, SERIAL_8N1);
   mmi.setTapRx(sniffRxByte);
   mmi.setTapTx(sniffTxFrame);
 
@@ -263,15 +268,15 @@ void setup() {
 
   Serial.println();
   Serial.println(F("=== MMI lib diag ==="));
-  Serial.println(F("Port: Serial3 RX3=15 TX3=14, 9600 8E1"));
+  Serial.println(F("Port: Serial3 RX3=15 TX3=14, RX=8N1 TX(DLE)=8E1 hack"));
   Serial.println(F("DLE parser: arduinoMMI. Image events: 67 3E/3A decoder."));
 
   delay(300);
-  printStage("Boot: send illumination (DLE 60 FF)");
-  mmi.setIllumination(MMI_ILLUMINATION);
+  printStage("Boot: send illumination (DLE 60 FF) via 8E1");
+  uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
   delay(50);
-  printStage("Boot: send enableKeys (DLE 70 12)");
-  mmi.enableKeys();
+  printStage("Boot: send enableKeys (DLE 70 12) via 8E1");
+  uart8E1(); mmi.enableKeys(); uart8N1();
 
   printStage("Waiting for panel...");
 }
@@ -281,10 +286,10 @@ void loop() {
 
   if (sniffLen > 0 && (millis() - sniffLastMs) > 120) flushSniff();
 
-  // Периодическая подсветка + keep-alive, как в MMI_3G (на 8E1 панель понимает DLE TX).
+  // Периодическая подсветка + keep-alive. DLE TX шлём через 8E1 хак.
   if (panelSeen && (millis() - lastIllumMs) > 650) {
     lastIllumMs = millis();
-    mmi.setIllumination(MMI_ILLUMINATION);
+    uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
   }
   if (gKeepAlive30 && (millis() - lastKeepAliveMs) > 200) {
     lastKeepAliveMs = millis();
@@ -306,7 +311,7 @@ void loop() {
       Serial.println(kButtons[i].name);
 
       if (gLights[i]) {
-        gLights[i]->set(pressedNow);
+        uart8E1(); gLights[i]->set(pressedNow); uart8N1();
         Serial.print(F("[LIGHT] id=0x"));
         printHex8(kButtons[i].id);
         Serial.println(pressedNow ? F(" ON") : F(" OFF"));
