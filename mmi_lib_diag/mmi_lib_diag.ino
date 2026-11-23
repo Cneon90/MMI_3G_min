@@ -191,7 +191,7 @@ static void flushSniff() {
     lastPanelAliveMs = millis();
     if (!panelSeen) {
       panelSeen = true;
-      printStage("Panel alive: enabling periodic illumination");
+      printStage("Panel alive: first burst received (periodic illum/keepalive currently OFF)");
     }
     imgFireEvents(sniffBuf, sniffLen);
 
