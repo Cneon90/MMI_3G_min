@@ -7,7 +7,7 @@
 static constexpr uint8_t MMI_BUTTON_COUNT = 17;
 static constexpr uint8_t MMI_WHEEL_COUNT = 2;
 static constexpr uint8_t MMI_BUFFER_SIZE = 32;
-static constexpr uint8_t MMI_ILLUMINATION = 0xFF;
+static uint8_t gIllumination = 0xFF;
 
 struct ButtonMapEntry {
   uint8_t id;
@@ -48,27 +48,33 @@ static constexpr size_t kWheelEntryCount = sizeof(kWheels) / sizeof(kWheels[0]);
 
 Mmi mmi(&Serial3, SERIAL_8E1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
 MmiButton *gButtons[kButtonEntryCount] = {nullptr};
-MmiLight *gLights[kButtonEntryCount] = {nullptr};
-MmiWheel *gWheels[kWheelEntryCount] = {nullptr};
+MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
+MmiWheel  *gWheels[kWheelEntryCount]  = {nullptr};
 bool gLastPressed[kButtonEntryCount] = {false};
 
 static bool gVerbose = false;
 
-// --- RAW sniff (verbose only) ---
+// --- RAW sniff / burst ---
 static uint8_t sniffBuf[64];
 static size_t sniffLen = 0;
 static uint32_t sniffLastMs = 0;
 static bool rxLineOpen = false;
 
-// --- image event carry/dedup fallback ---
+// --- image event carry/dedup (from MMI_3G) ---
 static uint8_t carry[2] = {0, 0};
 static size_t carryLen = 0;
 static int lastImgId = -1;
 static bool lastImgPressed = false;
 static uint32_t lastImgMs = 0;
 
+// --- panel alive ---
 static bool panelSeen = false;
 static uint32_t lastPanelSeenMs = 0;
+static uint32_t lastIllumMs = 0;
+
+// Тест LED: чистый 8E1 (как MMI_3G). RX будет шумным, но TX кадры корректные.
+static void uart8E1() {}
+static void uart8N1() {}
 
 static void endRxLine() {
   if (rxLineOpen) {
@@ -82,10 +88,16 @@ static void printHex8(uint8_t b) {
   Serial.print(b, HEX);
 }
 
-static void vlog(const __FlashStringHelper *msg) {
+static void printStage(const char *msg) {
   if (!gVerbose) return;
   endRxLine();
-  Serial.print(F("[V] "));
+  Serial.print(F("[STAGE] "));
+  Serial.println(msg);
+}
+
+static void printStageAlways(const char *msg) {
+  endRxLine();
+  Serial.print(F("[STAGE] "));
   Serial.println(msg);
 }
 
@@ -128,17 +140,19 @@ static bool imgEvtDecode(const uint8_t *buf, size_t len, size_t i, int &id, bool
   return false;
 }
 
-static void imgFireEvents(const uint8_t *buf, size_t len) {
+static int imgFireEvents(const uint8_t *buf, size_t len) {
   uint8_t comb[80];
   size_t n = 0;
   for (size_t k = 0; k < carryLen && n < sizeof(comb); ++k) comb[n++] = carry[k];
   for (size_t k = 0; k < len && n < sizeof(comb); ++k) comb[n++] = buf[k];
 
+  int fired = 0;
   for (size_t i = 0; i + 2 < n; ++i) {
     int id; bool pressed;
     if (!imgEvtDecode(comb, n, i, id, pressed)) continue;
     if (id == lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 700) continue;
     lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
+    fired++;
 
     for (size_t k = 0; k < kButtonEntryCount; ++k) {
       if (gButtons[k] && kButtons[k].id == (uint8_t)id) {
@@ -148,11 +162,11 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
 
     if (gVerbose) {
       endRxLine();
-      Serial.print(F("[V][IMG] "));
-      Serial.print(pressed ? F("DOWN") : F("UP  "));
+      Serial.print(F("[BTN-IMG] "));
+      Serial.print(pressed ? F("DOWN") : F("UP"));
       Serial.print(F(" id=0x"));
       printHex8((uint8_t)id);
-      Serial.print(' ');
+      Serial.print(F(" "));
       Serial.println(btnName((uint8_t)id));
     }
     i += 2;
@@ -160,40 +174,56 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
 
   carryLen = 0;
   for (size_t k = (n >= 2 ? n - 2 : 0); k < n; ++k) carry[carryLen++] = comb[k];
+  return fired;
 }
 
 static void flushSniff() {
   if (sniffLen == 0) return;
+  if (gVerbose) endRxLine();
 
   bool panelAck = (sniffLen == 1 && sniffBuf[0] == 0x06);
   bool allZero = true;
   for (size_t i = 0; i < sniffLen; ++i) if (sniffBuf[i]) { allZero = false; break; }
+
+  uint8_t pingState = 0xFF;
+  for (size_t i = 0; i + 2 < sniffLen; ++i) {
+    if (sniffBuf[i] == 0x67 && sniffBuf[i + 1] == 0x1A) { pingState = sniffBuf[i + 2]; break; }
+  }
+
+  if (gVerbose) {
+    if (panelAck) {
+      Serial.println(F("[STAGE] Panel -> Arduino: ACK 06"));
+    } else if (pingState != 0xFF) {
+      Serial.print(F("[STAGE] Panel -> Arduino: ping/state 67 1A, state=0x"));
+      printHex8(pingState);
+      Serial.println();
+    } else if (!allZero) {
+      Serial.println(F("[STAGE] Panel -> Arduino: raw burst"));
+    }
+  }
 
   if (!panelAck && !allZero) {
     bool firstContact = (lastPanelSeenMs == 0);
     lastPanelSeenMs = millis();
     if (!panelSeen) {
       panelSeen = true;
-      if (gVerbose) vlog(F("Panel seen"));
+      printStage("Panel alive");
     }
     imgFireEvents(sniffBuf, sniffLen);
 
-    // ACK non-ACK bursts (helps on noisy 8E1/no-inverter setups).
+    uart8E1();
     Serial3.write((uint8_t)0x06);
     Serial3.flush();
-    if (gVerbose) {
-      endRxLine();
-      Serial.println(F("[V][TX ACK] 06"));
-    }
+    uart8N1();
+    if (gVerbose) Serial.println(F("[TX -> PANEL ACK] 06 (auto-ACK burst, 8E1)"));
 
     if (firstContact) {
-      mmi.setIllumination(MMI_ILLUMINATION);
-      mmi.enableKeys();
-      if (gVerbose) vlog(F("First contact: resent illum+enableKeys"));
+      printStage("Panel first contact: resend init (illum)");
+      delay(30);
+      uart8E1(); mmi.setIllumination(gIllumination); uart8N1();
     }
   }
 
-  if (gVerbose && rxLineOpen) endRxLine();
   sniffLen = 0;
 }
 
@@ -202,7 +232,7 @@ static void sniffRxByte(uint8_t b) {
   if (sniffLen > 0 && (now - sniffLastMs) > 120) flushSniff();
   if (gVerbose) {
     if (!rxLineOpen) {
-      Serial.print(F("[V][RX] "));
+      Serial.print(F("[RX <- PANEL] "));
       rxLineOpen = true;
     }
     printHex8(b);
@@ -215,7 +245,7 @@ static void sniffRxByte(uint8_t b) {
 static void sniffTxFrame(const uint8_t *data, uint8_t len) {
   if (!gVerbose) return;
   endRxLine();
-  Serial.print(F("[V][TX] "));
+  Serial.print(F("[TX -> PANEL] "));
   for (uint8_t i = 0; i < len; ++i) { printHex8(data[i]); Serial.print(' '); }
   if (len == 1 && data[0] == 0x06) Serial.print(F("(ACK)"));
   Serial.println();
@@ -224,17 +254,19 @@ static void sniffTxFrame(const uint8_t *data, uint8_t len) {
 static void onMmiEvent(uint8_t code) {
   if (gVerbose) {
     endRxLine();
-    Serial.print(F("[V][MMI] event 0x"));
+    Serial.print(F("[MMI-DLE] event 0x"));
     printHex8(code);
     Serial.println();
   }
   if (code == 0x35) {
-    mmi.setIllumination(MMI_ILLUMINATION);
+    endRxLine();
+    Serial.println(F("[PANEL] Ready (0x35)"));
+    mmi.setIllumination(gIllumination);
   }
 }
 
 static void printHelp() {
-  Serial.println(F("Commands: v=toggle verbose, ?=help"));
+  Serial.println(F("Commands: v=verbose toggle, bXX=set illum hex (e.g. bFF), ?=help"));
 }
 
 void setup() {
@@ -256,9 +288,9 @@ void setup() {
   Serial.println(F("MMI lib diag ready. Default: button/wheel events only."));
   printHelp();
 
-  delay(200);
-  mmi.setIllumination(MMI_ILLUMINATION);
-  mmi.enableKeys();
+  delay(300);
+  uart8E1(); mmi.setIllumination(gIllumination); uart8N1();
+  if (gVerbose) printStage("Boot: illumination sent");
 }
 
 void loop() {
@@ -272,12 +304,39 @@ void loop() {
     } else if (c == '?') {
       endRxLine();
       printHelp();
+    } else if (c == 'b' || c == 'B') {
+      // Формат: bFF / b7F / b01 (hex). Читаем до 2 hex символов.
+      char hex[3] = {0, 0, 0};
+      uint8_t n = 0;
+      uint32_t t0 = millis();
+      while (n < 2 && (millis() - t0) < 50) {
+        if (!Serial.available()) continue;
+        char h = (char)Serial.peek();
+        bool isHex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+        if (!isHex) break;
+        hex[n++] = (char)Serial.read();
+      }
+      if (n > 0) {
+        uint8_t val = (uint8_t)strtoul(hex, nullptr, 16);
+        gIllumination = val;
+        uart8E1(); mmi.setIllumination(gIllumination); uart8N1();
+        endRxLine();
+        Serial.print(F("[ILLUM] set to 0x"));
+        printHex8(gIllumination);
+        Serial.println();
+      }
     }
   }
 
   mmi.update(onMmiEvent);
 
   if (sniffLen > 0 && (millis() - sniffLastMs) > 120) flushSniff();
+
+  // Периодический пинг/подсветка - держим панель в активном состоянии.
+  if (panelSeen && (millis() - lastIllumMs) > 650) {
+    lastIllumMs = millis();
+    uart8E1(); mmi.setIllumination(gIllumination); uart8N1();
+  }
 
   for (size_t i = 0; i < kButtonEntryCount; ++i) {
     MmiButton *btn = gButtons[i];
@@ -288,7 +347,14 @@ void loop() {
       Serial.print(kButtons[i].name);
       Serial.println(pressedNow ? F(" pressed") : F(" released"));
 
-      if (gLights[i]) gLights[i]->set(pressedNow);
+      if (gLights[i]) {
+        uart8E1(); gLights[i]->set(pressedNow); uart8N1();
+      }
+      if (gVerbose) {
+        Serial.print(F("[LIGHT] id=0x"));
+        printHex8(kButtons[i].id);
+        Serial.println(pressedNow ? F(" ON") : F(" OFF"));
+      }
       gLastPressed[i] = pressedNow;
     }
   }
