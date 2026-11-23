@@ -63,11 +63,19 @@ static uint32_t lastPanelAliveMs = 0;
 static uint32_t lastIllumMs = 0;
 static bool panelSeen = false;
 static uint32_t lastPanelSeenMs = 0;
+static uint32_t panelFirstSeenMs = 0;
 
 // --- optional keep-alive, like MMI_3G default ---
 // 0x30 keepalive может мешать на 8E1 без инвертора; пробуем только periodic illum.
 static bool gKeepAlive30 = false;
 static uint32_t lastKeepAliveMs = 0;
+
+// --- LED sweep diagnostic ---
+static bool gLedSweepDone = false;
+static bool gLedSweepActive = false;
+static uint8_t gLedSweepIdx = 0;
+static uint32_t gLedSweepNextMs = 0;
+static bool gLedSweepOn = false;
 
 // RX лучше читается на 8N1, но DLE TX панель понимает на 8E1 (без инвертора на RX).
 // Хак: временно переключаем UART на 8E1 для DLE-команд, потом обратно на 8N1.
@@ -199,7 +207,8 @@ static void flushSniff() {
     lastPanelAliveMs = millis();
     if (!panelSeen) {
       panelSeen = true;
-      printStage("Panel alive: enabling periodic illum + 0x30 keepalive");
+      panelFirstSeenMs = millis();
+      printStage("Panel alive: enabling periodic illum");
     }
     imgFireEvents(sniffBuf, sniffLen);
 
@@ -294,6 +303,41 @@ void loop() {
   if (gKeepAlive30 && (millis() - lastKeepAliveMs) > 200) {
     lastKeepAliveMs = millis();
     Serial3.write((uint8_t)0x30);
+  }
+
+  // Диагностика LED: через 5с после первого контакта по очереди зажигаем все кнопки.
+  if (panelSeen && !gLedSweepDone && !gLedSweepActive && (millis() - panelFirstSeenMs) > 5000) {
+    gLedSweepActive = true;
+    gLedSweepIdx = 0;
+    gLedSweepOn = false;
+    gLedSweepNextMs = millis();
+    printStage("LED sweep start: cycling all button LEDs");
+  }
+  if (gLedSweepActive && (int32_t)(millis() - gLedSweepNextMs) >= 0) {
+    if (!gLedSweepOn) {
+      if (gLedSweepIdx >= kButtonEntryCount) {
+        gLedSweepActive = false;
+        gLedSweepDone = true;
+        printStage("LED sweep done");
+      } else {
+        uint8_t id = kButtons[gLedSweepIdx].id;
+        endRxLine();
+        Serial.print(F("[LED-SWEEP] ON  id=0x")); printHex8(id);
+        Serial.print(' '); Serial.println(btnName(id));
+        uart8E1(); mmi.setLight(id, true); uart8N1();
+        gLedSweepOn = true;
+        gLedSweepNextMs = millis() + 700;
+      }
+    } else {
+      uint8_t id = kButtons[gLedSweepIdx].id;
+      endRxLine();
+      Serial.print(F("[LED-SWEEP] OFF id=0x")); printHex8(id);
+      Serial.print(' '); Serial.println(btnName(id));
+      uart8E1(); mmi.setLight(id, false); uart8N1();
+      gLedSweepOn = false;
+      gLedSweepIdx++;
+      gLedSweepNextMs = millis() + 200;
+    }
   }
 
   // Зеркалим состояние кнопок на подсветку рядом с кнопкой.
