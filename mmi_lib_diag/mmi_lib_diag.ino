@@ -1,13 +1,8 @@
 #include "arduinoMmi.h"
 
-// Минимальный тест с vendored arduinoMMI.
-// Цель: подсветка панели + распознавание нажатий (DLE 30/31 и image 67 3E/3A) + подсветка кнопок.
-//
-// Подключение (Arduino Mega 2560):
-//   MMI TX -> Serial3 RX3 (15)
-//   MMI RX -> Serial3 TX3 (14)
-//   GND общий
-// Важно: в рабочем MMI_3G на RX был аппаратный инвертор UART.
+// MMI 3G / E380 panel diag via vendored arduinoMMI.
+// Mega 2560: Serial3 RX3=15 <- panel TX, TX3=14 -> panel RX, common GND.
+// Working MMI_3G reference used hardware RX inverter + SERIAL_8E1.
 
 static constexpr uint8_t MMI_BUTTON_COUNT = 17;
 static constexpr uint8_t MMI_WHEEL_COUNT = 2;
@@ -40,46 +35,40 @@ static const ButtonMapEntry kButtons[] = {
 };
 static constexpr size_t kButtonEntryCount = sizeof(kButtons) / sizeof(kButtons[0]);
 
+struct WheelMapEntry {
+  uint8_t id;
+  const char *name;
+};
+
+static const WheelMapEntry kWheels[] = {
+  {0x50, "BIG_WHEEL"},
+  {0x40, "SMALL_WHEEL"},
+};
+static constexpr size_t kWheelEntryCount = sizeof(kWheels) / sizeof(kWheels[0]);
+
 Mmi mmi(&Serial3, SERIAL_8E1, MMI_BUFFER_SIZE, MMI_BUTTON_COUNT, MMI_WHEEL_COUNT);
 MmiButton *gButtons[kButtonEntryCount] = {nullptr};
-MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
+MmiLight *gLights[kButtonEntryCount] = {nullptr};
+MmiWheel *gWheels[kWheelEntryCount] = {nullptr};
 bool gLastPressed[kButtonEntryCount] = {false};
 
-// --- RAW sniff / burst ---
+static bool gVerbose = false;
+
+// --- RAW sniff (verbose only) ---
 static uint8_t sniffBuf[64];
 static size_t sniffLen = 0;
 static uint32_t sniffLastMs = 0;
 static bool rxLineOpen = false;
 
-// --- image event carry/dedup (from MMI_3G) ---
+// --- image event carry/dedup fallback ---
 static uint8_t carry[2] = {0, 0};
 static size_t carryLen = 0;
 static int lastImgId = -1;
 static bool lastImgPressed = false;
 static uint32_t lastImgMs = 0;
 
-// --- panel alive / illumination ---
-static uint32_t lastPanelAliveMs = 0;
-static uint32_t lastIllumMs = 0;
 static bool panelSeen = false;
 static uint32_t lastPanelSeenMs = 0;
-static uint32_t panelFirstSeenMs = 0;
-
-// --- optional keep-alive, like MMI_3G default ---
-// 0x30 keepalive может мешать на 8E1 без инвертора; пробуем только periodic illum.
-static bool gKeepAlive30 = false;
-static uint32_t lastKeepAliveMs = 0;
-
-// --- LED sweep diagnostic ---
-static bool gLedSweepDone = false;
-static bool gLedSweepActive = false;
-static uint8_t gLedSweepIdx = 0;
-static uint32_t gLedSweepNextMs = 0;
-static bool gLedSweepOn = false;
-
-// Тест LED: чистый 8E1 (как MMI_3G). RX будет шумным, но TX кадры корректные.
-static void uart8E1() {}
-static void uart8N1() {}
 
 static void endRxLine() {
   if (rxLineOpen) {
@@ -93,9 +82,10 @@ static void printHex8(uint8_t b) {
   Serial.print(b, HEX);
 }
 
-static void printStage(const char *msg) {
+static void vlog(const __FlashStringHelper *msg) {
+  if (!gVerbose) return;
   endRxLine();
-  Serial.print(F("[STAGE] "));
+  Serial.print(F("[V] "));
   Serial.println(msg);
 }
 
@@ -138,19 +128,17 @@ static bool imgEvtDecode(const uint8_t *buf, size_t len, size_t i, int &id, bool
   return false;
 }
 
-static int imgFireEvents(const uint8_t *buf, size_t len) {
+static void imgFireEvents(const uint8_t *buf, size_t len) {
   uint8_t comb[80];
   size_t n = 0;
   for (size_t k = 0; k < carryLen && n < sizeof(comb); ++k) comb[n++] = carry[k];
   for (size_t k = 0; k < len && n < sizeof(comb); ++k) comb[n++] = buf[k];
 
-  int fired = 0;
   for (size_t i = 0; i + 2 < n; ++i) {
     int id; bool pressed;
     if (!imgEvtDecode(comb, n, i, id, pressed)) continue;
     if (id == lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 700) continue;
     lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
-    fired++;
 
     for (size_t k = 0; k < kButtonEntryCount; ++k) {
       if (gButtons[k] && kButtons[k].id == (uint8_t)id) {
@@ -158,107 +146,95 @@ static int imgFireEvents(const uint8_t *buf, size_t len) {
       }
     }
 
-    endRxLine();
-    Serial.print(F("[BTN-IMG] "));
-    Serial.print(pressed ? F("DOWN") : F("UP"));
-    Serial.print(F(" id=0x"));
-    printHex8((uint8_t)id);
-    Serial.print(F(" "));
-    Serial.print(btnName((uint8_t)id));
-    Serial.print(F("  raw: "));
-    for (size_t j = i; j < n && j < i + 3; ++j) { printHex8(comb[j]); Serial.print(' '); }
-    Serial.println();
+    if (gVerbose) {
+      endRxLine();
+      Serial.print(F("[V][IMG] "));
+      Serial.print(pressed ? F("DOWN") : F("UP  "));
+      Serial.print(F(" id=0x"));
+      printHex8((uint8_t)id);
+      Serial.print(' ');
+      Serial.println(btnName((uint8_t)id));
+    }
     i += 2;
   }
 
   carryLen = 0;
   for (size_t k = (n >= 2 ? n - 2 : 0); k < n; ++k) carry[carryLen++] = comb[k];
-  return fired;
 }
 
 static void flushSniff() {
   if (sniffLen == 0) return;
-  endRxLine();
 
   bool panelAck = (sniffLen == 1 && sniffBuf[0] == 0x06);
   bool allZero = true;
   for (size_t i = 0; i < sniffLen; ++i) if (sniffBuf[i]) { allZero = false; break; }
 
-  // Распознаем ping 67 1A <state> ...
-  uint8_t pingState = 0xFF;
-  for (size_t i = 0; i + 2 < sniffLen; ++i) {
-    if (sniffBuf[i] == 0x67 && sniffBuf[i + 1] == 0x1A) { pingState = sniffBuf[i + 2]; break; }
-  }
-
-  if (panelAck) {
-    Serial.println(F("[STAGE] Panel -> Arduino: ACK 06"));
-  } else if (pingState != 0xFF) {
-    Serial.print(F("[STAGE] Panel -> Arduino: ping/state 67 1A, state=0x"));
-    printHex8(pingState);
-    Serial.println();
-  } else if (!allZero) {
-    Serial.println(F("[STAGE] Panel -> Arduino: raw burst"));
-  }
-
   if (!panelAck && !allZero) {
     bool firstContact = (lastPanelSeenMs == 0);
     lastPanelSeenMs = millis();
-    lastPanelAliveMs = millis();
     if (!panelSeen) {
       panelSeen = true;
-      panelFirstSeenMs = millis();
-      printStage("Panel alive: enabling periodic illum");
+      if (gVerbose) vlog(F("Panel seen"));
     }
     imgFireEvents(sniffBuf, sniffLen);
 
-    // ACK на не-ACK bursts, как в MMI_3G sniff. ВАЖНО: ACK шлём в 8E1.
-    uart8E1();
+    // ACK non-ACK bursts (helps on noisy 8E1/no-inverter setups).
     Serial3.write((uint8_t)0x06);
     Serial3.flush();
-    uart8N1();
-    Serial.println(F("[TX -> PANEL ACK] 06 (auto-ACK burst, 8E1)"));
+    if (gVerbose) {
+      endRxLine();
+      Serial.println(F("[V][TX ACK] 06"));
+    }
 
-    // Если Arduino стартовал раньше панели - повторяем init один раз.
     if (firstContact) {
-      printStage("Panel first contact: resend init (illum only)");
-      delay(30);
-      uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
+      mmi.setIllumination(MMI_ILLUMINATION);
+      mmi.enableKeys();
+      if (gVerbose) vlog(F("First contact: resent illum+enableKeys"));
     }
   }
 
+  if (gVerbose && rxLineOpen) endRxLine();
   sniffLen = 0;
 }
 
 static void sniffRxByte(uint8_t b) {
   uint32_t now = millis();
   if (sniffLen > 0 && (now - sniffLastMs) > 120) flushSniff();
-  if (!rxLineOpen) {
-    Serial.print(F("[RX <- PANEL] "));
-    rxLineOpen = true;
+  if (gVerbose) {
+    if (!rxLineOpen) {
+      Serial.print(F("[V][RX] "));
+      rxLineOpen = true;
+    }
+    printHex8(b);
+    Serial.print(' ');
   }
-  printHex8(b);
-  Serial.print(' ');
   if (sniffLen < sizeof(sniffBuf)) sniffBuf[sniffLen++] = b;
   sniffLastMs = now;
 }
 
 static void sniffTxFrame(const uint8_t *data, uint8_t len) {
+  if (!gVerbose) return;
   endRxLine();
-  Serial.print(F("[TX -> PANEL] "));
+  Serial.print(F("[V][TX] "));
   for (uint8_t i = 0; i < len; ++i) { printHex8(data[i]); Serial.print(' '); }
   if (len == 1 && data[0] == 0x06) Serial.print(F("(ACK)"));
   Serial.println();
 }
 
 static void onMmiEvent(uint8_t code) {
-  endRxLine();
-  Serial.print(F("[MMI-DLE] event 0x"));
-  printHex8(code);
-  Serial.println();
+  if (gVerbose) {
+    endRxLine();
+    Serial.print(F("[V][MMI] event 0x"));
+    printHex8(code);
+    Serial.println();
+  }
   if (code == 0x35) {
-    printStage("DLE 0x35 received: panel activated, set illumination");
     mmi.setIllumination(MMI_ILLUMINATION);
   }
+}
+
+static void printHelp() {
+  Serial.println(F("Commands: v=toggle verbose, ?=help"));
 }
 
 void setup() {
@@ -273,71 +249,60 @@ void setup() {
     gButtons[i] = mmi.createButton(kButtons[i].id);
     gLights[i] = new MmiLight(kButtons[i].id, &mmi);
   }
+  for (size_t i = 0; i < kWheelEntryCount; ++i) {
+    gWheels[i] = mmi.createWheel(kWheels[i].id);
+  }
 
-  Serial.println();
-  Serial.println(F("=== MMI lib diag ==="));
-  Serial.println(F("Port: Serial3 RX3=15 TX3=14, 9600 8E1 pure (LED test)"));
-  Serial.println(F("DLE parser: arduinoMMI. Image events: 67 3E/3A decoder."));
+  Serial.println(F("MMI lib diag ready. Default: button/wheel events only."));
+  printHelp();
 
-  delay(300);
-  printStage("Boot: send illumination (DLE 60 FF) only (no enableKeys)");
-  uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
-
-  printStage("Waiting for panel...");
+  delay(200);
+  mmi.setIllumination(MMI_ILLUMINATION);
+  mmi.enableKeys();
 }
 
 void loop() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == 'v' || c == 'V') {
+      gVerbose = !gVerbose;
+      endRxLine();
+      Serial.print(F("Verbose: "));
+      Serial.println(gVerbose ? F("ON") : F("OFF"));
+    } else if (c == '?') {
+      endRxLine();
+      printHelp();
+    }
+  }
+
   mmi.update(onMmiEvent);
 
   if (sniffLen > 0 && (millis() - sniffLastMs) > 120) flushSniff();
 
-  // Периодическая подсветка + keep-alive. DLE TX шлём через 8E1 хак.
-  if (panelSeen && (millis() - lastIllumMs) > 650) {
-    lastIllumMs = millis();
-    uart8E1(); mmi.setIllumination(MMI_ILLUMINATION); uart8N1();
-  }
-  if (gKeepAlive30 && (millis() - lastKeepAliveMs) > 200) {
-    lastKeepAliveMs = millis();
-    Serial3.write((uint8_t)0x30);
-  }
-
-  // Простой RAW тест: каждую 1с шлём NAV ON raw DLE-кадром, минуя библиотеку.
-  static uint32_t lastRawLedMs = 0;
-  if (panelSeen && (millis() - lastRawLedMs) > 1000) {
-    lastRawLedMs = millis();
-    uint8_t frame[] = {0x10, 0x02, 0x68, 0x01, 0x05, 0x10, 0x03, 0x93};
-    endRxLine();
-    Serial.println(F("[RAW-LED] NAV id=0x05 ON (raw)"));
-    Serial.print(F("[TX -> PANEL] "));
-    for (uint8_t i = 0; i < sizeof(frame); i++) { printHex8(frame[i]); Serial.print(' '); }
-    Serial.println();
-    uart8E1();
-    Serial3.write(frame, sizeof(frame));
-    Serial3.flush();
-    uart8N1();
-  }
-
-  // Зеркалим состояние кнопок на подсветку рядом с кнопкой.
   for (size_t i = 0; i < kButtonEntryCount; ++i) {
     MmiButton *btn = gButtons[i];
     if (!btn) continue;
     bool pressedNow = btn->isPressed() || btn->isHeld();
     if (pressedNow != gLastPressed[i]) {
       endRxLine();
-      Serial.print(F("[BTN] "));
-      Serial.print(pressedNow ? F("DOWN") : F("UP  "));
-      Serial.print(F(" id=0x"));
-      printHex8(kButtons[i].id);
-      Serial.print(' ');
-      Serial.println(kButtons[i].name);
+      Serial.print(kButtons[i].name);
+      Serial.println(pressedNow ? F(" pressed") : F(" released"));
 
-      if (gLights[i]) {
-        uart8E1(); gLights[i]->set(pressedNow); uart8N1();
-        Serial.print(F("[LIGHT] id=0x"));
-        printHex8(kButtons[i].id);
-        Serial.println(pressedNow ? F(" ON") : F(" OFF"));
-      }
+      if (gLights[i]) gLights[i]->set(pressedNow);
       gLastPressed[i] = pressedNow;
+    }
+  }
+
+  for (size_t i = 0; i < kWheelEntryCount; ++i) {
+    MmiWheel *wheel = gWheels[i];
+    if (!wheel) continue;
+    if (wheel->wasTurned()) {
+      endRxLine();
+      Serial.print(kWheels[i].name);
+      Serial.print(F(" "));
+      int8_t amount = wheel->getAmount();
+      if (amount > 0) Serial.print('+');
+      Serial.println((int)amount);
     }
   }
 }
