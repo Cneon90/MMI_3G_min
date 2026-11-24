@@ -85,11 +85,10 @@ static constexpr uint8_t kEvtTypePress     = 0x3E;
 static constexpr uint8_t kEvtTypeRelease   = 0x3A;
 // Шайбы (наблюдено при вращении): 2-й байт = тип, 3-й байт = направление
 // (FD / FB), 4-й байт — контрольный/служебный.
-//   FA -> большая шайба (подтверждено: крутили большую — шли 67 FA FD/FB)
-//   BE -> малая шайба (кадры того же вида, но другой тип)
+//   BE -> большая шайба, FA -> малая шайба
 //   F2 -> НЕ шайба: фоновые кадры состояния панели (идут и без вращения)
-static constexpr uint8_t kWheelTypeBig       = 0xFA;
-static constexpr uint8_t kWheelTypeSmall     = 0xBE;
+static constexpr uint8_t kWheelTypeBig       = 0xBE;
+static constexpr uint8_t kWheelTypeSmall     = 0xFA;
 static constexpr uint8_t kNoiseTypeState     = 0xF2;
 static constexpr uint8_t kWheelDirPlus       = 0xFD;
 static constexpr uint8_t kWheelDirMinus      = 0xFB;
@@ -110,7 +109,7 @@ static constexpr uint8_t kTxRepeat = 3;
 // иначе повторное нажатие никогда не сработает.
 static bool gBtnDown[kButtonEntryCount] = {false};
 static uint32_t gBtnLastEventMs[kButtonEntryCount] = {0};
-static constexpr uint32_t kAutoReleaseMs = 400;
+static constexpr uint32_t kAutoReleaseMs = 160;
 
 // ---------------- DLE parser state (same as mmi_raw_diag) ----------------
 static uint8_t payload[64];
@@ -127,6 +126,10 @@ static uint32_t lastPanelRxMs = 0;
 static bool panelSeen = false;
 static bool rxLineOpen = false;
 static bool gSuppressAck = false;
+// Скорый разбор бурста, как только в нём появился завершённый event-кадр:
+// фон панели (67 F2 xx) идёт непрерывно и не даёт сработать таймауту тишины.
+static bool gFlushDue = false;
+static uint32_t gFlushDueMs = 0;
 
 // Keep-alive: панель надо кормить байтом 0x30 каждые 200 мс (как в MMI_3G),
 // иначе она замолкает и перестаёт присылать события/кадры колёс.
@@ -321,7 +324,16 @@ static bool decodeUnitCode(uint8_t c, bool &pressed, uint8_t &id) {
   return false;
 }
 
-static void fireUnitEvent(uint8_t id, bool pressed, const uint8_t *frame = nullptr, size_t flen = 0) {
+// NEXT (0x10) — особая клавиша: на этой панели её код приходит и как
+// "press NEXT" для клавиш RADIO/NAME/NAV/INFO/TOP_LEFT/RETURN, а настоящий
+// кадр этой клавиши выглядит так же. Поэтому press NEXT держим в ожидании:
+// если рядом придёт release-образ другой клавиши, считаем, что нажата она;
+// если не придёт — это действительно NEXT.
+static bool gNextPending = false;
+static uint32_t gNextPendingMs = 0;
+static constexpr uint32_t kNextPendingMs = 700;
+
+static void fireUnitEventNow(uint8_t id, bool pressed, const uint8_t *frame = nullptr, size_t flen = 0) {
   if (id == (uint8_t)lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 120) return;
   lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
 
@@ -339,6 +351,17 @@ static void fireUnitEvent(uint8_t id, bool pressed, const uint8_t *frame = nullp
     Serial.print(' ');
     Serial.println(btnName(id));
   }
+}
+
+static void fireUnitEvent(uint8_t id, bool pressed, const uint8_t *frame = nullptr, size_t flen = 0) {
+  if (pressed && id == 0x10) {
+    // Возможно, это не NEXT, а код клавиши RADIO/NAME/NAV/... — подождём.
+    gNextPending = true;
+    gNextPendingMs = millis();
+    return;
+  }
+  if (pressed) gNextPending = false;  // нажата конкретная клавиша
+  fireUnitEventNow(id, pressed, frame, flen);
 }
 
 static void imgFireEvents(const uint8_t *buf, size_t len) {
@@ -381,12 +404,29 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
         }
       }
     } else if (type == kNoiseTypeState) {
-      // 67 F2 xx — фон панели (идёт и без нажатий/вращения), не событие
-    } else if (gVerbose) {
-      endRxLine();
-      Serial.print(F("[EVT-RAW] "));
-      for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
-      Serial.println();
+      // Фон панели — 67 F2 xx. Но у NAME release-образ выглядит как 67 F2 DF:
+      // принимаем его только если прямо перед этим был press NEXT.
+      bool dcPressed = false;
+      uint8_t dcId = 0;
+      if (gNextPending && i + 2 < end && comb[i + 2] == 0xDF &&
+          decodeUnitCode(type, dcPressed, dcId) && !dcPressed) {
+        fireUnitEvent(dcId, true, comb + i, end - i);
+      }
+    } else {
+      // Часть клавиш панель шлёт НЕ press-образом, а release-образом этой же
+      // клавиши + press NEXT (RADIO -> 67 9E DF, NAME -> 67 F2 DF 09,
+      // NAV -> 67 EA DF, ...). Считаем такой кадр нажатием этой клавиши.
+      bool dcPressed = false;
+      uint8_t dcId = 0;
+      if (gNextPending && i + 2 < end && comb[i + 2] == 0xDF &&
+          decodeUnitCode(type, dcPressed, dcId) && !dcPressed) {
+        fireUnitEvent(dcId, true, comb + i, end - i);
+      } else if (gVerbose) {
+        endRxLine();
+        Serial.print(F("[EVT-RAW] "));
+        for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
+        Serial.println();
+      }
     }
     i = end;
   }
@@ -461,6 +501,7 @@ static bool burstIsOnlyStateNoise() {
 }
 
 static void flushBurst() {
+  gFlushDue = false;
   if (burstLen == 0) return;
 
   bool noise = burstIsOnlyStateNoise();
@@ -531,6 +572,17 @@ static void pollRx() {
 
     if (burstLen < sizeof(burst)) burst[burstLen++] = b;
 
+    // Завершённый event-кадр (67 3E/3A/FA/BE xx) уже в буфере — назначаем
+    // разбор через 12 мс (успеет дойти 4-й байт), не дожидаясь тишины.
+    if (burstLen >= 3 && burst[burstLen - 3] == 0x67) {
+      uint8_t t = burst[burstLen - 2];
+      if (t == kEvtTypePress || t == kEvtTypeRelease ||
+          t == kWheelTypeBig || t == kWheelTypeSmall) {
+        gFlushDueMs = millis() + 12;
+        gFlushDue = true;
+      }
+    }
+
     // Fast-ACK: как в MMI_3G — на событие кнопки отвечаем сразу, не ждём
     // конца burst, иначе панель может замолчать.
     if (burstLen >= 3 && !gSuppressAck && burst[burstLen - 3] == 0x67) {
@@ -588,10 +640,13 @@ static void pollRx() {
     }
   }
 
-  // Если бурст уже подтверждён fast-ACK, панель прислала всё что хотела —
-  // разбираем быстрее, чтобы событие в консоли не отставало на 120 мс.
-  const uint32_t idleTimeout = gSuppressAck ? 30 : 120;
-  if (burstLen > 0 && (millis() - lastRxMs) > idleTimeout) flushBurst();
+  // Разбираем бурст: либо по скорому сроку (в нём есть event-кадр), либо
+  // по тишине на линии.
+  if (burstLen > 0) {
+    const uint32_t idleTimeout = gSuppressAck ? 30 : 120;
+    bool due = gFlushDue && (int32_t)(millis() - gFlushDueMs) >= 0;
+    if (due || (millis() - lastRxMs) > idleTimeout) flushBurst();
+  }
 }
 
 // ---------------- console ----------------
@@ -645,6 +700,7 @@ static void handleConsole() {
       waitCrc = false;
       payloadLen = 0;
       burstLen = 0;
+      gFlushDue = false;
       carryLen = 0;
       carry[0] = carry[1] = 0;
       lastImgId = -1;
@@ -705,6 +761,13 @@ void loop() {
   handleConsole();
   pollRx();
   ledSweepTick();
+
+  // Отложенный NEXT: если за kNextPendingMs не пришёл release-образ другой
+  // клавиши, значит нажата действительно клавиша NEXT.
+  if (gNextPending && (uint32_t)(millis() - gNextPendingMs) >= kNextPendingMs) {
+    gNextPending = false;
+    fireUnitEventNow(0x10, true);
+  }
 
   // Keep-alive: одиночный 0x30 каждые 200 мс (как в MMI_3G).
   // Без него панель замолкает и перестаёт слать события/кадры колёс.
