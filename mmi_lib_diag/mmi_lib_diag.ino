@@ -79,6 +79,7 @@ static uint32_t gLedNextMs[kButtonEntryCount] = {0};
 static constexpr uint16_t kLedDelayMs = 60;
 static constexpr uint16_t kLedRefreshMs = 150;
 static int16_t gWheelPending[kWheelEntryCount] = {0};
+static uint16_t gWheelFrame[kWheelEntryCount] = {0};  // (type<<8)|dir последнего кадра
 
 // Типы event-кадров панели: 67 <type> [<unit-код>] ...
 static constexpr uint8_t kEvtTypePress     = 0x3E;
@@ -130,6 +131,7 @@ static bool gSuppressAck = false;
 // фон панели (67 F2 xx) идёт непрерывно и не даёт сработать таймауту тишины.
 static bool gFlushDue = false;
 static uint32_t gFlushDueMs = 0;
+static uint32_t burstStartMs = 0;
 
 // Keep-alive: панель надо кормить байтом 0x30 каждые 200 мс (как в MMI_3G),
 // иначе она замолкает и перестаёт присылать события/кадры колёс.
@@ -234,13 +236,14 @@ static void setButton(uint8_t id, bool pressed) {
   }
 }
 
-static void setWheel(uint8_t id, int8_t amount) {
+static void setWheel(uint8_t id, int8_t amount, uint8_t frameType = 0, uint8_t frameDir = 0) {
   for (size_t i = 0; i < kWheelEntryCount; ++i) {
     if (gWheels[i] && kWheels[i].id == id) {
       int16_t v = gWheelPending[i] + amount;
       if (v > 127) v = 127;
       if (v < -127) v = -127;
       gWheelPending[i] = v;
+      if (frameType) gWheelFrame[i] = ((uint16_t)frameType << 8) | frameDir;
     }
   }
 }
@@ -394,8 +397,8 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
       if (i + 2 < end) {
         uint8_t dir = comb[i + 2];
         uint8_t wheelId = (type == kWheelTypeBig) ? 0x50 : 0x40;
-        if (dir == kWheelDirPlus)       setWheel(wheelId, +1);
-        else if (dir == kWheelDirMinus) setWheel(wheelId, -1);
+        if (dir == kWheelDirPlus)       setWheel(wheelId, +1, type, dir);
+        else if (dir == kWheelDirMinus) setWheel(wheelId, -1, type, dir);
         else if (gVerbose) {
           endRxLine();
           Serial.print(F("[EVT-RAW] "));
@@ -508,7 +511,9 @@ static void flushBurst() {
 
   if (gVerbose && !noise) {
     endRxLine();
-    Serial.print(F("[RX <- PANEL] "));
+    Serial.print(F("[RX +"));
+    Serial.print(burstStartMs);
+    Serial.print(F("] "));
     for (uint8_t i = 0; i < burstLen; ++i) { printHex8(burst[i]); Serial.print(' '); }
     Serial.println();
   }
@@ -570,7 +575,10 @@ static void pollRx() {
     lastRxMs = millis();
     lastPanelRxMs = lastRxMs;
 
-    if (burstLen < sizeof(burst)) burst[burstLen++] = b;
+    if (burstLen < sizeof(burst)) {
+      if (burstLen == 0) burstStartMs = millis();
+      burst[burstLen++] = b;
+    }
 
     // Завершённый event-кадр (67 3E/3A/FA/BE xx) уже в буфере — назначаем
     // разбор через 12 мс (успеет дойти 4-й байт), не дожидаясь тишины.
@@ -858,7 +866,18 @@ void loop() {
       Serial.print(' ');
       int8_t amount = wheel->getAmount();
       if (amount > 0) Serial.print('+');
-      Serial.println((int)amount);
+      Serial.print((int)amount);
+      Serial.print(F(" t="));
+      Serial.print(millis());
+      if (gWheelFrame[i]) {
+        Serial.print(F(" ["));
+        printHex8((uint8_t)(gWheelFrame[i] >> 8));
+        Serial.print(' ');
+        printHex8((uint8_t)(gWheelFrame[i] & 0xFF));
+        Serial.print(']');
+        gWheelFrame[i] = 0;
+      }
+      Serial.println();
     }
   }
 }
