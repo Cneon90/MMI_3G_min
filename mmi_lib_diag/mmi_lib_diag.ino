@@ -13,6 +13,16 @@
 static uint8_t gIllumination = 0xFF;
 static bool gVerbose = false;
 
+// LED-зеркало (68 xx <id> на нажатие). Можно выключить командой x, чтобы
+// панель не слала в ответ свои LED-кадры (67 5E ... / обрывки 67 F2 xx) —
+// это нужно для чистого захвата кадров колёс.
+static bool gLedMirror = true;
+
+// Кадрирование UART: 8E1 (как в референсе) или 8N2 (в MMI_3G один и тот же
+// кадр читался по-разному при 8E1/8N2). Переключается командой f.
+static bool gUart8N2 = false;
+static uint32_t gUartMode = SERIAL_8E1;
+
 // ---------------- button / wheel tables ----------------
 struct ButtonMapEntry {
   uint8_t id;
@@ -73,9 +83,12 @@ static int16_t gWheelPending[kWheelEntryCount] = {0};
 // Типы event-кадров панели: 67 <type> [<unit-код>] ...
 static constexpr uint8_t kEvtTypePress     = 0x3E;
 static constexpr uint8_t kEvtTypeRelease   = 0x3A;
-// Вращение большого колеса в 67-потоке: 67 BE ... (наблюдено на чистом тесте).
-// ВНИМАНИЕ: 67 F2 xx — НЕ колесо, это хвост LED-кадра панели (67 5E ... DF F2 cs).
-static constexpr uint8_t kWheelTypePlus    = 0xBE;
+// Шайбы (наблюдено при вращении): 2-й байт = тип, 3-й байт = направление
+// (FD / FB), 4-й байт — контрольный/служебный.
+static constexpr uint8_t kWheelTypeA       = 0xBE;  // напр. большое колесо
+static constexpr uint8_t kWheelTypeB       = 0xFA;  // напр. малая шайба
+static constexpr uint8_t kWheelDirPlus     = 0xFD;
+static constexpr uint8_t kWheelDirMinus    = 0xFB;
 
 // LED-кнопки: 68 01 <id> зажигает светодиод, но его яркость задаётся
 // отдельно командой 64 99 01 (setHighlightLevel). Без неё светодиоды
@@ -350,13 +363,39 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
           fireUnitEvent(id, pressed, comb + i, end - i);
         }
       }
-    } else if (type == kWheelTypePlus) {
-      setWheel(0x50, +1);
-    } else if (gVerbose) {
-      endRxLine();
-      Serial.print(F("[EVT-RAW] "));
-      for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
-      Serial.println();
+    } else if (type == kWheelTypeA || type == kWheelTypeB) {
+      if (i + 2 < end) {
+        uint8_t dir = comb[i + 2];
+        uint8_t wheelId = (type == kWheelTypeA) ? 0x50 : 0x40;
+        if (dir == kWheelDirPlus)       setWheel(wheelId, +1);
+        else if (dir == kWheelDirMinus) setWheel(wheelId, -1);
+        else if (gVerbose) {
+          endRxLine();
+          Serial.print(F("[EVT-RAW] "));
+          for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
+          Serial.println();
+        }
+      }
+    } else {
+      // Диагностика: при нажатии части клавиш панель шлёт НЕ press-образ,
+      // а release-образ этой же клавиши + press NEXT (например 67 EA DF для
+      // NAV). Помечаем такие кадры, чтобы было видно, какая это клавиша.
+      bool dcPressed = false;
+      uint8_t dcId = 0;
+      if (decodeUnitCode(type, dcPressed, dcId) && !dcPressed &&
+          i + 2 < end && comb[i + 2] == 0xDF) {
+        endRxLine();
+        Serial.print(F("[KEY?] release-образ 0x"));
+        printHex8(type);
+        Serial.print(F(" + press NEXT -> похоже на "));
+        Serial.println(btnName(dcId));
+      }
+      if (gVerbose) {
+        endRxLine();
+        Serial.print(F("[EVT-RAW] "));
+        for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
+        Serial.println();
+      }
     }
     i = end;
   }
@@ -537,7 +576,7 @@ static void pollRx() {
 
 // ---------------- console ----------------
 static void printHelp() {
-  Serial.println(F("Commands: v=verbose, s=LED sweep (all buttons), h=LED brightness 64 99 01, e=enableKeys 70 12, k=ka 0x30, i=illum-ping, bXX=illum hex (bFF), ?=help"));
+  Serial.println(F("Commands: v=verbose, s=LED sweep (all buttons), h=LED brightness 64 99 01, e=enableKeys 70 12, k=ka 0x30, i=illum-ping, bXX=illum hex (bFF), x=LED-mirror on/off, f=UART 8E1/8N2, ?=help"));
 }
 
 static void handleConsole() {
@@ -567,6 +606,31 @@ static void handleConsole() {
       txEnableKeys();
     } else if (c == 's' || c == 'S') {
       ledSweepStart();
+    } else if (c == 'x' || c == 'X') {
+      gLedMirror = !gLedMirror;
+      if (!gLedMirror) {
+        for (size_t i = 0; i < kButtonEntryCount; ++i) gLedActive[i] = false;
+      }
+      endRxLine();
+      Serial.print(F("LED-mirror (68 xx на нажатие): "));
+      Serial.println(gLedMirror ? F("ON") : F("OFF (чистый захват кадров)"));
+    } else if (c == 'f' || c == 'F') {
+      gUart8N2 = !gUart8N2;
+      gUartMode = gUart8N2 ? (uint32_t)SERIAL_8N2 : (uint32_t)SERIAL_8E1;
+      if (gMmi) gMmi->reconfigure(9600, (uint8_t)gUartMode);
+      else Serial3.begin(9600, (uint8_t)gUartMode);
+      // сброс своего парсера: после смены кадрирования старые хвосты невалидны
+      prevDle = false;
+      inFrame = false;
+      waitCrc = false;
+      payloadLen = 0;
+      burstLen = 0;
+      carryLen = 0;
+      carry[0] = carry[1] = 0;
+      lastImgId = -1;
+      endRxLine();
+      Serial.print(F("[UART] режим -> "));
+      Serial.println(gUart8N2 ? F("8N2") : F("8E1"));
     } else if (c == 'b' || c == 'B') {
       char hex[3] = {0, 0, 0};
       uint8_t n = 0;
@@ -670,7 +734,7 @@ void loop() {
 
   // LED-зеркало: шлём 68 01/00 <id> с повторами, пока кнопка "нажата"
   for (size_t i = 0; i < kButtonEntryCount; ++i) {
-    if (!gLedActive[i] || !gLights[i]) continue;
+    if (!gLedMirror || !gLedActive[i] || !gLights[i]) continue;
     if ((int32_t)(millis() - gLedNextMs[i]) < 0) continue;
 
     if (gLedOn[i]) {
