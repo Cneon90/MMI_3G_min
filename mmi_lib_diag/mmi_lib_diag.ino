@@ -85,10 +85,14 @@ static constexpr uint8_t kEvtTypePress     = 0x3E;
 static constexpr uint8_t kEvtTypeRelease   = 0x3A;
 // Шайбы (наблюдено при вращении): 2-й байт = тип, 3-й байт = направление
 // (FD / FB), 4-й байт — контрольный/служебный.
-static constexpr uint8_t kWheelTypeA       = 0xBE;  // напр. большое колесо
-static constexpr uint8_t kWheelTypeB       = 0xFA;  // напр. малая шайба
-static constexpr uint8_t kWheelDirPlus     = 0xFD;
-static constexpr uint8_t kWheelDirMinus    = 0xFB;
+//   FA -> большая шайба (подтверждено: крутили большую — шли 67 FA FD/FB)
+//   BE -> малая шайба (кадры того же вида, но другой тип)
+//   F2 -> НЕ шайба: фоновые кадры состояния панели (идут и без вращения)
+static constexpr uint8_t kWheelTypeBig       = 0xFA;
+static constexpr uint8_t kWheelTypeSmall     = 0xBE;
+static constexpr uint8_t kNoiseTypeState     = 0xF2;
+static constexpr uint8_t kWheelDirPlus       = 0xFD;
+static constexpr uint8_t kWheelDirMinus      = 0xFB;
 
 // LED-кнопки: 68 01 <id> зажигает светодиод, но его яркость задаётся
 // отдельно командой 64 99 01 (setHighlightLevel). Без неё светодиоды
@@ -174,9 +178,9 @@ static const char *btnName(uint8_t id) {
 }
 
 // ---------------- TX ----------------
-static void txAck() {
+static void txAck(bool logIt = true) {
   Serial3.write((uint8_t)0x06);
-  if (gVerbose) {
+  if (gVerbose && logIt) {
     endRxLine();
     Serial.println(F("[TX -> PANEL ACK] 06"));
   }
@@ -363,10 +367,10 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
           fireUnitEvent(id, pressed, comb + i, end - i);
         }
       }
-    } else if (type == kWheelTypeA || type == kWheelTypeB) {
+    } else if (type == kWheelTypeBig || type == kWheelTypeSmall) {
       if (i + 2 < end) {
         uint8_t dir = comb[i + 2];
-        uint8_t wheelId = (type == kWheelTypeA) ? 0x50 : 0x40;
+        uint8_t wheelId = (type == kWheelTypeBig) ? 0x50 : 0x40;
         if (dir == kWheelDirPlus)       setWheel(wheelId, +1);
         else if (dir == kWheelDirMinus) setWheel(wheelId, -1);
         else if (gVerbose) {
@@ -376,26 +380,13 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
           Serial.println();
         }
       }
-    } else {
-      // Диагностика: при нажатии части клавиш панель шлёт НЕ press-образ,
-      // а release-образ этой же клавиши + press NEXT (например 67 EA DF для
-      // NAV). Помечаем такие кадры, чтобы было видно, какая это клавиша.
-      bool dcPressed = false;
-      uint8_t dcId = 0;
-      if (decodeUnitCode(type, dcPressed, dcId) && !dcPressed &&
-          i + 2 < end && comb[i + 2] == 0xDF) {
-        endRxLine();
-        Serial.print(F("[KEY?] release-образ 0x"));
-        printHex8(type);
-        Serial.print(F(" + press NEXT -> похоже на "));
-        Serial.println(btnName(dcId));
-      }
-      if (gVerbose) {
-        endRxLine();
-        Serial.print(F("[EVT-RAW] "));
-        for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
-        Serial.println();
-      }
+    } else if (type == kNoiseTypeState) {
+      // 67 F2 xx — фон панели (идёт и без нажатий/вращения), не событие
+    } else if (gVerbose) {
+      endRxLine();
+      Serial.print(F("[EVT-RAW] "));
+      for (size_t j = i; j < end; ++j) { printHex8(comb[j]); Serial.print(' '); }
+      Serial.println();
     }
     i = end;
   }
@@ -450,9 +441,36 @@ static void onFrameEnd() {
   burstLen = 0;
 }
 
+// Burst состоит только из фоновых кадров панели (67 F2 xx) и ACK-байтов —
+// такие панель шлёт постоянно, в том числе без нажатий/вращения.
+static bool burstIsOnlyStateNoise() {
+  uint8_t i = 0;
+  bool any = false;
+  while (i < burstLen) {
+    if (burst[i] == 0x7E || burst[i] == 0x06) { ++i; continue; }
+    if (i + 1 < burstLen && burst[i] == 0x67 && burst[i + 1] == kNoiseTypeState) {
+      any = true;
+      i += 2;
+      while (i < burstLen && burst[i] != 0x00 && burst[i] != 0x67) ++i;
+      if (i < burstLen && burst[i] == 0x00) ++i;
+      continue;
+    }
+    return false;
+  }
+  return any;
+}
+
 static void flushBurst() {
   if (burstLen == 0) return;
-  if (gVerbose) endRxLine();
+
+  bool noise = burstIsOnlyStateNoise();
+
+  if (gVerbose && !noise) {
+    endRxLine();
+    Serial.print(F("[RX <- PANEL] "));
+    for (uint8_t i = 0; i < burstLen; ++i) { printHex8(burst[i]); Serial.print(' '); }
+    Serial.println();
+  }
 
   bool panelAck = (burstLen == 1 && (burst[0] == 0x06 || burst[0] == 0x7E));
   // Панель может ответить серией 7E — это тоже ACK, отвечать на него нельзя,
@@ -471,7 +489,7 @@ static void flushBurst() {
     if (burst[i] == 0x67 && burst[i + 1] == 0x1A) { pingState = burst[i + 2]; break; }
   }
 
-  if (gVerbose) {
+  if (gVerbose && !noise) {
     if (panelAck) {
       Serial.println(F("[STAGE] Panel -> Arduino: ACK 06"));
     } else if (pingState != 0xFF) {
@@ -492,7 +510,7 @@ static void flushBurst() {
 
     // Same as mmi_raw_diag: ACK any non-ACK burst from the panel.
     // Если по событию уже был fast-ACK, второй раз не шлём.
-    if (!gSuppressAck) txAck();
+    if (!gSuppressAck) txAck(!noise);
     gSuppressAck = false;
 
     if (firstContact) {
@@ -513,27 +531,26 @@ static void pollRx() {
 
     if (burstLen < sizeof(burst)) burst[burstLen++] = b;
 
-    if (gVerbose) {
-      if (!rxLineOpen) {
-        Serial.print(F("[RX <- PANEL] "));
-        rxLineOpen = true;
-      }
-      printHex8(b);
-      Serial.print(' ');
-    }
-
     // Fast-ACK: как в MMI_3G — на событие кнопки отвечаем сразу, не ждём
     // конца burst, иначе панель может замолчать.
     if (burstLen >= 3 && !gSuppressAck && burst[burstLen - 3] == 0x67) {
       uint8_t c1 = burst[burstLen - 2], c2 = burst[burstLen - 1];
       bool pressed; uint8_t id;
-      if ((c1 == 0x3E || c1 == 0x3A) && decodeUnitCode(c2, pressed, id) &&
-          ((c1 == 0x3A) == pressed)) {
+      bool isKey = (c1 == 0x3E || c1 == 0x3A) && decodeUnitCode(c2, pressed, id) &&
+                   ((c1 == 0x3A) == pressed);
+      // Кадр шайбы 67 FA/BE FD/FB: подтверждаем сразу по байту направления.
+      // Без этого ACK уходил только через 120 мс простоя, и панель "замолкала"
+      // между щелчками.
+      bool isWheel = (c1 == kWheelTypeBig || c1 == kWheelTypeSmall) &&
+                     (c2 == kWheelDirPlus || c2 == kWheelDirMinus);
+      if (isKey || isWheel) {
         Serial3.write((uint8_t)0x06);
         gSuppressAck = true;
         if (gVerbose) {
           endRxLine();
-          Serial.println(F("[TX -> PANEL] 06 (fast ACK event)"));
+          Serial.print(F("[TX -> PANEL] 06 (fast ACK "));
+          Serial.print(isWheel ? F("wheel") : F("event"));
+          Serial.println(F(")"));
         }
       }
     }
@@ -571,7 +588,10 @@ static void pollRx() {
     }
   }
 
-  if (burstLen > 0 && (millis() - lastRxMs) > 120) flushBurst();
+  // Если бурст уже подтверждён fast-ACK, панель прислала всё что хотела —
+  // разбираем быстрее, чтобы событие в консоли не отставало на 120 мс.
+  const uint32_t idleTimeout = gSuppressAck ? 30 : 120;
+  if (burstLen > 0 && (millis() - lastRxMs) > idleTimeout) flushBurst();
 }
 
 // ---------------- console ----------------
