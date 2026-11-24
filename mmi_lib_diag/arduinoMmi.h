@@ -77,14 +77,8 @@ public:
     this->write(message, sizeof(message));
   }
   void setLight(uint8_t id, bool state) {
-    if (id == 0x10) {
-      uint8_t message[] = { 0x68, (uint8_t)(state ? 0x01 : 0x00), id, id };
-      this->write(message, sizeof(message));
-    }
-    else {
-      uint8_t message[] = { 0x68, (uint8_t)(state ? 0x01 : 0x00), id };
-      this->write(message, sizeof(message));
-    }
+    uint8_t message[] = { 0x68, (uint8_t)(state ? 0x01 : 0x00), id };
+    this->write(message, sizeof(message));
   }
   void enableKeys() {
     uint8_t message[] = { 0x70, 0x12 };

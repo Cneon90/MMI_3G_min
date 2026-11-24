@@ -74,6 +74,10 @@ static constexpr uint8_t kWheelTypePlus    = 0xBE;
 // поэтому шлём ТОЛЬКО на старте (и по команде h), не по событиям.
 static constexpr uint8_t kHighlightLevel = 0x99;
 
+// Любая команда может "потеряться" (в референсе 2 включения из 10).
+// Поэтому LED/яркость шлём несколько раз подряд.
+static constexpr uint8_t kTxRepeat = 3;
+
 // Авто-отпуск: панель не всегда присылает release по кнопке (особенно без
 // инвертора). Если по кнопке давно не было событий — считаем, что отпущена,
 // иначе повторное нажатие никогда не сработает.
@@ -176,9 +180,9 @@ static void txEnableKeys() {
 }
 
 static void txHighlight() {
-  gMmi->setHighlightLevel(kHighlightLevel);
+  for (uint8_t n = 0; n < kTxRepeat; ++n) gMmi->setHighlightLevel(kHighlightLevel);
   endRxLine();
-  Serial.println(F("[TX -> PANEL highlight] 64 99 01 (LED brightness)"));
+  Serial.println(F("[TX -> PANEL highlight] 64 99 01 x3 (LED brightness)"));
 }
 
 static void panelReady() {
@@ -208,6 +212,58 @@ static void setWheel(uint8_t id, int8_t amount) {
       if (v < -127) v = -127;
       gWheelPending[i] = v;
     }
+  }
+}
+
+// LED кнопки: 68 01/00 <id>, повторяем (одиночный кадр часто теряется).
+static void txLed(uint8_t id, bool on) {
+  for (uint8_t n = 0; n < kTxRepeat; ++n) gMmi->setLight(id, on);
+}
+
+// ---- LED sweep: по очереди мигаем всеми кнопками (как sweep68 в MMI_3G) ----
+static bool gLedSweep = false;
+static size_t gLedSweepPos = 0;
+static uint8_t gLedSweepPhase = 0;
+static uint32_t gLedSweepNextMs = 0;
+
+static void ledSweepStart() {
+  gLedSweep = true;
+  gLedSweepPos = 0;
+  gLedSweepPhase = 0;
+  gLedSweepNextMs = millis() + 300;
+  for (uint8_t n = 0; n < kTxRepeat; ++n) gMmi->setIllumination(gIllumination);
+  for (uint8_t n = 0; n < kTxRepeat; ++n) gMmi->setHighlightLevel(kHighlightLevel);
+  endRxLine();
+  Serial.println(F("[LEDTEST] start: each button blinks 400 ms (illum + 64 99 01 sent)"));
+}
+
+static void ledSweepTick() {
+  if (!gLedSweep) return;
+  if ((int32_t)(millis() - gLedSweepNextMs) < 0) return;
+
+  if (gLedSweepPos >= kButtonEntryCount) {
+    gLedSweep = false;
+    endRxLine();
+    Serial.println(F("[LEDTEST] done"));
+    return;
+  }
+
+  uint8_t id = kButtons[gLedSweepPos].id;
+  if (gLedSweepPhase == 0) {
+    gMmi->setIllumination(gIllumination);
+    txLed(id, true);
+    endRxLine();
+    Serial.print(F("[LEDTEST] ON  0x"));
+    printHex8(id);
+    Serial.print(' ');
+    Serial.println(kButtons[gLedSweepPos].name);
+    gLedSweepPhase = 1;
+    gLedSweepNextMs = millis() + 400;
+  } else {
+    txLed(id, false);
+    gLedSweepPhase = 0;
+    ++gLedSweepPos;
+    gLedSweepNextMs = millis() + 250;
   }
 }
 
@@ -387,11 +443,9 @@ static void flushBurst() {
     gSuppressAck = false;
 
     if (firstContact) {
-      vstage(F("Panel first contact: resend illum + enableKeys"));
+      vstage(F("Panel first contact: resend illum"));
       delay(30);
       txIllumination();
-      delay(50);
-      txEnableKeys();
     }
   }
 
@@ -469,7 +523,7 @@ static void pollRx() {
 
 // ---------------- console ----------------
 static void printHelp() {
-  Serial.println(F("Commands: v=verbose, k=ka 0x30 on/off, i=illum-ping on/off, h=resend LED brightness (64 99 01), bXX=illum hex (bFF), ?=help"));
+  Serial.println(F("Commands: v=verbose, s=LED sweep (all buttons), h=LED brightness 64 99 01, e=enableKeys 70 12, k=ka 0x30, i=illum-ping, bXX=illum hex (bFF), ?=help"));
 }
 
 static void handleConsole() {
@@ -495,6 +549,10 @@ static void handleConsole() {
       Serial.println(gIllumPing ? F("ON (650 ms)") : F("OFF"));
     } else if (c == 'h' || c == 'H') {
       txHighlight();
+    } else if (c == 'e' || c == 'E') {
+      txEnableKeys();
+    } else if (c == 's' || c == 'S') {
+      ledSweepStart();
     } else if (c == 'b' || c == 'B') {
       char hex[3] = {0, 0, 0};
       uint8_t n = 0;
@@ -542,14 +600,13 @@ void setup() {
   txIllumination(true);
   delay(100);
   txHighlight();
-  delay(100);
-  txEnableKeys();
-  vstage(F("Boot: illum 60 FF + LED brightness 64 99 01 + enableKeys"));
+  vstage(F("Boot: illum 60 FF + LED brightness 64 99 01 (enableKeys НЕ шлём: 70 12 глушит панель; e = прислать вручную)"));
 }
 
 void loop() {
   handleConsole();
   pollRx();
+  ledSweepTick();
 
   // Keep-alive: одиночный 0x30 каждые 200 мс (как в MMI_3G).
   // Без него панель замолкает и перестаёт слать события/кадры колёс.
@@ -586,11 +643,15 @@ void loop() {
       Serial.print(kButtons[i].name);
       Serial.println(pressedNow ? F(" pressed") : F(" released"));
       if (gLights[i]) {
+        // Как в рабочем прогоне MMI_3G: перед зажиганием LED обновляем подсветку.
+        if (pressedNow) gMmi->setIllumination(gIllumination);
         gLights[i]->set(pressedNow);
+        // дублируем: одиночный кадр LED часто теряется
+        for (uint8_t n = 1; n < kTxRepeat; ++n) gMmi->setLight(kButtons[i].id, pressedNow);
         if (gVerbose) {
           endRxLine();
           Serial.print(F("[S68] setLight "));
-          Serial.print(pressedNow ? F("ON ") : F("OFF"));
+          Serial.print(pressedNow ? F("ON  ") : F("OFF "));
           Serial.print(F("id=0x"));
           printHex8(kButtons[i].id);
           Serial.print(' ');
