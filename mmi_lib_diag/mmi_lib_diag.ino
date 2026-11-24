@@ -58,6 +58,16 @@ static MmiButton *gButtons[kButtonEntryCount] = {nullptr};
 static MmiLight  *gLights[kButtonEntryCount]  = {nullptr};
 static MmiWheel  *gWheels[kWheelEntryCount]  = {nullptr};
 static bool gLastPressed[kButtonEntryCount] = {false};
+
+// LED на нажатие: панель принимает 68 xx <id> не всегда и не мгновенно после
+// события (в sweep68 кадры идут размеренно). Поэтому ставим в очередь с
+// задержкой и повторяем, пока кнопка "держится".
+static bool gLedActive[kButtonEntryCount] = {false};
+static bool gLedOn[kButtonEntryCount] = {false};
+static bool gLedLogged[kButtonEntryCount] = {false};
+static uint32_t gLedNextMs[kButtonEntryCount] = {0};
+static constexpr uint16_t kLedDelayMs = 60;
+static constexpr uint16_t kLedRefreshMs = 150;
 static int16_t gWheelPending[kWheelEntryCount] = {0};
 
 // Типы event-кадров панели: 67 <type> [<unit-код>] ...
@@ -294,7 +304,7 @@ static bool decodeUnitCode(uint8_t c, bool &pressed, uint8_t &id) {
   return false;
 }
 
-static void fireUnitEvent(uint8_t id, bool pressed) {
+static void fireUnitEvent(uint8_t id, bool pressed, const uint8_t *frame = nullptr, size_t flen = 0) {
   if (id == (uint8_t)lastImgId && pressed == lastImgPressed && (millis() - lastImgMs) < 120) return;
   lastImgId = id; lastImgPressed = pressed; lastImgMs = millis();
 
@@ -302,6 +312,10 @@ static void fireUnitEvent(uint8_t id, bool pressed) {
   if (gVerbose) {
     endRxLine();
     Serial.print(F("[BTN-IMG] "));
+    if (frame && flen) {
+      for (size_t k = 0; k < flen; ++k) { printHex8(frame[k]); Serial.print(' '); }
+      Serial.print(F("=> "));
+    }
     Serial.print(pressed ? F("DOWN") : F("UP"));
     Serial.print(F(" id=0x"));
     printHex8(id);
@@ -333,7 +347,7 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
       if (i + 2 < end) {
         bool pressed; uint8_t id;
         if (decodeUnitCode(comb[i + 2], pressed, id) && pressed == (type == kEvtTypePress)) {
-          fireUnitEvent(id, pressed);
+          fireUnitEvent(id, pressed, comb + i, end - i);
         }
       }
     } else if (type == kWheelTypePlus) {
@@ -643,22 +657,42 @@ void loop() {
       Serial.print(kButtons[i].name);
       Serial.println(pressedNow ? F(" pressed") : F(" released"));
       if (gLights[i]) {
-        // Как в рабочем прогоне MMI_3G: перед зажиганием LED обновляем подсветку.
-        if (pressedNow) gMmi->setIllumination(gIllumination);
-        gLights[i]->set(pressedNow);
-        // дублируем: одиночный кадр LED часто теряется
-        for (uint8_t n = 1; n < kTxRepeat; ++n) gMmi->setLight(kButtons[i].id, pressedNow);
-        if (gVerbose) {
-          endRxLine();
-          Serial.print(F("[S68] setLight "));
-          Serial.print(pressedNow ? F("ON  ") : F("OFF "));
-          Serial.print(F("id=0x"));
-          printHex8(kButtons[i].id);
-          Serial.print(' ');
-          Serial.println(kButtons[i].name);
-        }
+        // Ставим LED в очередь: панель принимает 68 xx <id> не мгновенно после
+        // события, поэтому первый кадр уходит с задержкой, дальше повторяем.
+        gLedActive[i] = true;
+        gLedOn[i] = pressedNow;
+        gLedLogged[i] = false;
+        gLedNextMs[i] = millis() + kLedDelayMs;
       }
       gLastPressed[i] = pressedNow;
+    }
+  }
+
+  // LED-зеркало: шлём 68 01/00 <id> с повторами, пока кнопка "нажата"
+  for (size_t i = 0; i < kButtonEntryCount; ++i) {
+    if (!gLedActive[i] || !gLights[i]) continue;
+    if ((int32_t)(millis() - gLedNextMs[i]) < 0) continue;
+
+    if (gLedOn[i]) {
+      gMmi->setIllumination(gIllumination);
+      gLights[i]->set(true);
+      for (uint8_t n = 1; n < kTxRepeat; ++n) gMmi->setLight(kButtons[i].id, true);
+      gLedNextMs[i] = millis() + kLedRefreshMs;
+    } else {
+      gLights[i]->set(false);
+      for (uint8_t n = 1; n < kTxRepeat; ++n) gMmi->setLight(kButtons[i].id, false);
+      gLedActive[i] = false;
+    }
+
+    if (gVerbose && !gLedLogged[i]) {
+      gLedLogged[i] = true;
+      endRxLine();
+      Serial.print(F("[S68] setLight "));
+      Serial.print(gLedOn[i] ? F("ON  ") : F("OFF "));
+      Serial.print(F("id=0x"));
+      printHex8(kButtons[i].id);
+      Serial.print(' ');
+      Serial.println(kButtons[i].name);
     }
   }
 
