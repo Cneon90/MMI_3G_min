@@ -61,12 +61,18 @@ static bool gLastPressed[kButtonEntryCount] = {false};
 static int16_t gWheelPending[kWheelEntryCount] = {0};
 
 // Типы event-кадров панели: 67 <type> [<unit-код>] ...
-// Из чистого эксперимента (вращение колеса без нажатий):
-//   BE -> колесо в одну сторону, F2 -> в другую.
 static constexpr uint8_t kEvtTypePress     = 0x3E;
 static constexpr uint8_t kEvtTypeRelease   = 0x3A;
+// Вращение большого колеса в 67-потоке: 67 BE ... (наблюдено на чистом тесте).
+// ВНИМАНИЕ: 67 F2 xx — НЕ колесо, это хвост LED-кадра панели (67 5E ... DF F2 cs).
 static constexpr uint8_t kWheelTypePlus    = 0xBE;
-static constexpr uint8_t kWheelTypeMinus   = 0xF2;
+
+// LED-кнопки: 68 01 <id> зажигает светодиод, но его яркость задаётся
+// отдельно командой 64 99 01 (setHighlightLevel). Без неё светодиоды
+// светят "в ноль" — поэтому нажимаем и ничего не видно.
+// ВАЖНО: 64 99 01 панель не ACK-ает, а при передаче в ответ на 0x35 вешалась,
+// поэтому шлём ТОЛЬКО на старте (и по команде h), не по событиям.
+static constexpr uint8_t kHighlightLevel = 0x99;
 
 // Авто-отпуск: панель не всегда присылает release по кнопке (особенно без
 // инвертора). Если по кнопке давно не было событий — считаем, что отпущена,
@@ -167,6 +173,12 @@ static void txEnableKeys() {
     Serial.println(F("[TX -> PANEL enableKeys] 70 12"));
   }
   gMmi->enableKeys();
+}
+
+static void txHighlight() {
+  gMmi->setHighlightLevel(kHighlightLevel);
+  endRxLine();
+  Serial.println(F("[TX -> PANEL highlight] 64 99 01 (LED brightness)"));
 }
 
 static void panelReady() {
@@ -270,8 +282,6 @@ static void imgFireEvents(const uint8_t *buf, size_t len) {
       }
     } else if (type == kWheelTypePlus) {
       setWheel(0x50, +1);
-    } else if (type == kWheelTypeMinus) {
-      setWheel(0x50, -1);
     } else if (gVerbose) {
       endRxLine();
       Serial.print(F("[EVT-RAW] "));
@@ -335,7 +345,15 @@ static void flushBurst() {
   if (burstLen == 0) return;
   if (gVerbose) endRxLine();
 
-  bool panelAck = (burstLen == 1 && burst[0] == 0x06);
+  bool panelAck = (burstLen == 1 && (burst[0] == 0x06 || burst[0] == 0x7E));
+  // Панель может ответить серией 7E — это тоже ACK, отвечать на него нельзя,
+  // иначе получается пинг-понг 06/7E и линия забивается мусором.
+  if (!panelAck) {
+    panelAck = true;
+    for (uint8_t i = 0; i < burstLen; ++i) {
+      if (burst[i] != 0x7E && burst[i] != 0x06) { panelAck = false; break; }
+    }
+  }
   bool allZero = true;
   for (uint8_t i = 0; i < burstLen; ++i) if (burst[i]) { allZero = false; break; }
 
@@ -451,7 +469,7 @@ static void pollRx() {
 
 // ---------------- console ----------------
 static void printHelp() {
-  Serial.println(F("Commands: v=verbose, k=ka 0x30 on/off, i=illum-ping on/off, bXX=illum hex (bFF), ?=help"));
+  Serial.println(F("Commands: v=verbose, k=ka 0x30 on/off, i=illum-ping on/off, h=resend LED brightness (64 99 01), bXX=illum hex (bFF), ?=help"));
 }
 
 static void handleConsole() {
@@ -475,6 +493,8 @@ static void handleConsole() {
       endRxLine();
       Serial.print(F("Illum-ping 60 xx: "));
       Serial.println(gIllumPing ? F("ON (650 ms)") : F("OFF"));
+    } else if (c == 'h' || c == 'H') {
+      txHighlight();
     } else if (c == 'b' || c == 'B') {
       char hex[3] = {0, 0, 0};
       uint8_t n = 0;
@@ -520,9 +540,11 @@ void setup() {
 
   delay(300);
   txIllumination(true);
-  delay(50);
+  delay(100);
+  txHighlight();
+  delay(100);
   txEnableKeys();
-  vstage(F("Boot: illumination + enableKeys sent, illum-ping 650 ms on"));
+  vstage(F("Boot: illum 60 FF + LED brightness 64 99 01 + enableKeys"));
 }
 
 void loop() {
@@ -563,7 +585,18 @@ void loop() {
       endRxLine();
       Serial.print(kButtons[i].name);
       Serial.println(pressedNow ? F(" pressed") : F(" released"));
-      if (gLights[i]) gLights[i]->set(pressedNow);
+      if (gLights[i]) {
+        gLights[i]->set(pressedNow);
+        if (gVerbose) {
+          endRxLine();
+          Serial.print(F("[S68] setLight "));
+          Serial.print(pressedNow ? F("ON ") : F("OFF"));
+          Serial.print(F("id=0x"));
+          printHex8(kButtons[i].id);
+          Serial.print(' ');
+          Serial.println(kButtons[i].name);
+        }
+      }
       gLastPressed[i] = pressedNow;
     }
   }
